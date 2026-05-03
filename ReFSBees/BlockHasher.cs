@@ -1,6 +1,4 @@
 using System.IO.Hashing;
-using Windows.Win32.Storage.FileSystem;
-using static Windows.Win32.PInvoke;
 
 namespace ReFSBees;
 
@@ -44,15 +42,14 @@ public sealed class BlockHasher : IBlockHasher
 
             for (long offset = start; offset < end; offset += clusterSize)
             {
-                var bytesRead = ReadBlock(handle, buf, offset);
-                if (bytesRead < clusterSize)
+                if (!FileHelper.ReadBlock(handle, buf, offset))
                     break;
 
                 // Skip all-zero blocks
-                if (IsAllZero(buf.AsSpan(0, bytesRead)))
+                if (IsAllZero(buf))
                     continue;
 
-                var hash = XxHash64.HashToUInt64(buf.AsSpan(0, bytesRead));
+                var hash = XxHash64.HashToUInt64(buf);
                 var newEntry = new HashEntry(hash, fileId, offset);
 
                 // Check hash table for existing match
@@ -66,24 +63,6 @@ public sealed class BlockHasher : IBlockHasher
                 // Insert into hash table (regardless of hit/miss)
                 _hashTable.Insert(newEntry);
             }
-        }
-    }
-
-    private static int ReadBlock(Microsoft.Win32.SafeHandles.SafeFileHandle handle, byte[] buffer, long offset)
-    {
-        unsafe
-        {
-            var overlapped = new System.Threading.NativeOverlapped
-            {
-                OffsetLow = (int)(offset & 0xFFFFFFFF),
-                OffsetHigh = (int)(offset >> 32),
-            };
-
-            uint bytesRead;
-            if (!ReadFile(handle, buffer.AsSpan(), &bytesRead, &overlapped))
-                return 0;
-
-            return (int)bytesRead;
         }
     }
 

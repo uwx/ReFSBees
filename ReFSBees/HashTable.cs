@@ -55,7 +55,7 @@ public sealed class HashTable : IHashTable
     {
         var hash = _view.ReadUInt64(offset);
         Span<byte> fileIdBytes = stackalloc byte[16];
-        _view.ReadArray(offset + 8, fileIdBytes);
+        ReadArray(_view, offset + 8, fileIdBytes);
         var fileId = new FileId128(fileIdBytes);
         var blockOffset = _view.ReadInt64(offset + 24);
         return new HashEntry(hash, fileId, blockOffset);

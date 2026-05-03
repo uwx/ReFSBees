@@ -1,6 +1,7 @@
 using System.Runtime.InteropServices;
 using Windows.Win32.Foundation;
 using Windows.Win32.Storage.FileSystem;
+using Windows.Win32.System.Ioctl;
 using static Windows.Win32.PInvoke;
 
 namespace ReFSBees;
@@ -123,8 +124,8 @@ public sealed class DedupAgent : IDedupAgent
 
         for (long off = 0; off < request.Length; off += clusterSize)
         {
-            if (!ReadBlock(source, buf1, request.SourceOffset + off) ||
-                !ReadBlock(dest, buf2, request.DestOffset + off))
+            if (!FileHelper.ReadBlock(source, buf1, request.SourceOffset + off) ||
+                !FileHelper.ReadBlock(dest, buf2, request.DestOffset + off))
                 return false;
 
             if (!buf1.AsSpan().SequenceEqual(buf2.AsSpan()))
@@ -240,24 +241,6 @@ public sealed class DedupAgent : IDedupAgent
             }
 
             return true;
-        }
-    }
-
-    private static bool ReadBlock(Microsoft.Win32.SafeHandles.SafeFileHandle handle, byte[] buffer, long offset)
-    {
-        unsafe
-        {
-            var overlapped = new System.Threading.NativeOverlapped
-            {
-                OffsetLow = (int)(offset & 0xFFFFFFFF),
-                OffsetHigh = (int)(offset >> 32),
-            };
-
-            uint bytesRead;
-            if (!ReadFile(handle, buffer.AsSpan(), &bytesRead, &overlapped))
-                return false;
-
-            return bytesRead == buffer.Length;
         }
     }
 }

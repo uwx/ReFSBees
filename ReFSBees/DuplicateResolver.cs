@@ -1,6 +1,3 @@
-using Windows.Win32.Storage.FileSystem;
-using static Windows.Win32.PInvoke;
-
 namespace ReFSBees;
 
 public sealed class DuplicateResolver : IDuplicateResolver
@@ -34,8 +31,8 @@ public sealed class DuplicateResolver : IDuplicateResolver
         var buf1 = new byte[clusterSize];
         var buf2 = new byte[clusterSize];
 
-        if (!ReadBlock(existingHandle, buf1, existing.Offset) ||
-            !ReadBlock(candidateHandle, buf2, candidate.Offset))
+        if (!FileHelper.ReadBlock(existingHandle, buf1, existing.Offset) ||
+            !FileHelper.ReadBlock(candidateHandle, buf2, candidate.Offset))
             return null;
 
         if (!buf1.AsSpan().SequenceEqual(buf2.AsSpan()))
@@ -54,8 +51,8 @@ public sealed class DuplicateResolver : IDuplicateResolver
             if (nextExisting + clusterSize > existingSize || nextCandidate + clusterSize > candidateSize)
                 break;
 
-            if (!ReadBlock(existingHandle, buf1, nextExisting) ||
-                !ReadBlock(candidateHandle, buf2, nextCandidate))
+            if (!FileHelper.ReadBlock(existingHandle, buf1, nextExisting) ||
+                !FileHelper.ReadBlock(candidateHandle, buf2, nextCandidate))
                 break;
 
             if (!buf1.AsSpan().SequenceEqual(buf2.AsSpan()))
@@ -73,8 +70,8 @@ public sealed class DuplicateResolver : IDuplicateResolver
             if (prevExisting < 0 || prevCandidate < 0)
                 break;
 
-            if (!ReadBlock(existingHandle, buf1, prevExisting) ||
-                !ReadBlock(candidateHandle, buf2, prevCandidate))
+            if (!FileHelper.ReadBlock(existingHandle, buf1, prevExisting) ||
+                !FileHelper.ReadBlock(candidateHandle, buf2, prevCandidate))
                 break;
 
             if (!buf1.AsSpan().SequenceEqual(buf2.AsSpan()))
@@ -96,24 +93,6 @@ public sealed class DuplicateResolver : IDuplicateResolver
         else
         {
             return new DedupRequest(candidate.FileId, existing.FileId, matchStartCand, matchStart, matchLength);
-        }
-    }
-
-    private static bool ReadBlock(Microsoft.Win32.SafeHandles.SafeFileHandle handle, byte[] buffer, long offset)
-    {
-        unsafe
-        {
-            var overlapped = new System.Threading.NativeOverlapped
-            {
-                OffsetLow = (int)(offset & 0xFFFFFFFF),
-                OffsetHigh = (int)(offset >> 32),
-            };
-
-            uint bytesRead;
-            if (!ReadFile(handle, buffer.AsSpan(), &bytesRead, &overlapped))
-                return false;
-
-            return bytesRead == buffer.Length;
         }
     }
 }
