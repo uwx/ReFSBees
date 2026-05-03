@@ -1,3 +1,6 @@
+using Windows.Win32.Storage.FileSystem;
+using Microsoft.Win32.SafeHandles;
+
 namespace ReFSBees;
 
 /// <summary>
@@ -12,7 +15,7 @@ public interface IVolumeHandle : IDisposable
     int ClusterSize { get; }
 
     /// <summary>The raw SafeFileHandle for DeviceIoControl calls.</summary>
-    Microsoft.Win32.SafeHandles.SafeFileHandle Handle { get; }
+    SafeFileHandle Handle { get; }
 
     /// <summary>Path to the .refsbees state directory on this volume.</summary>
     string StateDirectory { get; }
@@ -59,7 +62,7 @@ public interface IHashTable : IDisposable
     /// <summary>
     /// Promote an entry to the front of its bucket (on confirmed dedup match).
     /// </summary>
-    void Promote(ulong hash, FileId128 fileId, long offset);
+    void Promote(ulong hash, FILE_ID_128 fileId, long offset);
 
     /// <summary>
     /// Flush dirty pages to disk.
@@ -76,7 +79,7 @@ public interface IBlockHasher
     /// Hash all allocated blocks of a file. For each block, checks the hash table
     /// and yields candidate duplicate pairs on hash hits.
     /// </summary>
-    IEnumerable<(HashEntry Existing, HashEntry New)> HashFile(FileId128 fileId);
+    IEnumerable<(HashEntry Existing, HashEntry New)> HashFile(FILE_ID_128 fileId);
 }
 
 /// <summary>
@@ -116,6 +119,6 @@ public interface IDedupAgent
 /// </summary>
 public interface IStateStore
 {
-    ValueTask<ScanState> LoadAsync(CancellationToken cancellationToken = default);
-    ValueTask SaveAsync(ScanState state, CancellationToken cancellationToken = default);
+    ScanState Load();
+    void Save(ScanState state);
 }

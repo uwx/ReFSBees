@@ -1,4 +1,5 @@
-﻿using ReFSBees;
+﻿using Windows.Win32.Storage.FileSystem;
+using ReFSBees;
 
 // --- Configuration ---
 var driveLetter = args.Length > 0 ? args[0] : "Z:";
@@ -24,7 +25,7 @@ var deduper = new DedupAgent(volume);
 var stateStore = new StateStore(volume.StateDirectory);
 
 // --- Load state ---
-var state = await stateStore.LoadAsync();
+var state = stateStore.Load();
 Console.WriteLine();
 
 // --- Validate journal ---
@@ -39,6 +40,13 @@ if (state.JournalId != 0 && state.JournalId != journalId)
     state = new ScanState();
 }
 state.JournalId = journalId;
+
+var shutdownEvent = new ManualResetEvent(false);
+Console.CancelKeyPress += (_, e) =>
+{
+    e.Cancel = true;
+    shutdownEvent.Set();
+};
 
 // --- Phase 1: Initial scan (if not yet completed) ---
 if (!state.InitialScanComplete)
@@ -57,8 +65,13 @@ if (!state.InitialScanComplete)
             Console.Write($"\r  Scanned {fileCount} files, {deduper.OperationsPerformed} dedup ops, {deduper.BytesDeduplicated / (1024 * 1024)} MB saved");
             // Periodic state save
             state.InitialScanCursor = fileRef.FileReferenceNumber;
-            await stateStore.SaveAsync(state);
+            stateStore.Save(state);
             hashTable.Flush();
+
+            if (shutdownEvent.WaitOne(0))
+            {
+                break;
+            }
         }
 
         dedupCount += ProcessFile(fileRef.FileId, hasher, resolver, deduper);
@@ -70,64 +83,56 @@ if (!state.InitialScanComplete)
     // Save the current journal position so incremental starts from here
     (_, _, nextUsn) = scanner.QueryJournal();
     state.LastUsn = nextUsn;
-    await stateStore.SaveAsync(state);
+    stateStore.Save(state);
     hashTable.Flush();
 
     Console.WriteLine($"  Initial scan complete. {dedupCount} duplicate regions found.");
 }
 
-// --- Phase 2: Incremental deduplication loop ---
-Console.WriteLine();
-Console.WriteLine("=== Incremental deduplication (Ctrl+C to stop) ===");
-
-var cts = new CancellationTokenSource();
-Console.CancelKeyPress += (_, e) =>
+if (!shutdownEvent.WaitOne(0))
 {
-    e.Cancel = true;
-    cts.Cancel();
-};
+    // --- Phase 2: Incremental deduplication loop ---
+    Console.WriteLine();
+    Console.WriteLine("=== Incremental deduplication ===");
+}
 
-while (!cts.Token.IsCancellationRequested)
+while (!shutdownEvent.WaitOne(0))
 {
-    try
+    // Re-validate journal
+    var (currentJournalId, _, _) = scanner.QueryJournal();
+    if (currentJournalId != state.JournalId)
     {
-        // Re-validate journal
-        var (currentJournalId, _, _) = scanner.QueryJournal();
-        if (currentJournalId != state.JournalId)
-        {
-            Console.WriteLine("  Journal ID changed — full re-scan required. Restart the daemon.");
-            break;
-        }
-
-        var changes = scanner.ReadJournalChanges(state.LastUsn, out var newNextUsn);
-        var changeList = changes.ToList();
-
-        if (changeList.Count > 0)
-        {
-            // Deduplicate changed file IDs (same file may appear multiple times in the journal)
-            var uniqueFiles = changeList
-                .GroupBy(f => f.FileId)
-                .Select(g => g.First())
-                .ToList();
-
-            Console.WriteLine($"  {uniqueFiles.Count} changed files detected (USN {state.LastUsn} → {newNextUsn})");
-
-            foreach (var fileRef in uniqueFiles)
-            {
-                ProcessFile(fileRef.FileId, hasher, resolver, deduper);
-            }
-
-            state.LastUsn = newNextUsn;
-            await stateStore.SaveAsync(state, cts.Token);
-            hashTable.Flush();
-
-            Console.WriteLine($"  Stats: {deduper.OperationsPerformed} ops, {deduper.BytesDeduplicated / (1024 * 1024)} MB saved, {deduper.ErrorsEncountered} errors");
-        }
-
-        // Poll interval — wait a bit before checking again
-        await Task.Delay(2000, cts.Token);
+        Console.WriteLine("  Journal ID changed - full re-scan required. Restart the daemon.");
+        break;
     }
-    catch (OperationCanceledException)
+
+    var changes = scanner.ReadJournalChanges(state.LastUsn, out var newNextUsn);
+    var changeList = changes.ToList();
+
+    if (changeList.Count > 0)
+    {
+        // Deduplicate changed file IDs (same file may appear multiple times in the journal)
+        var uniqueFiles = changeList
+            .GroupBy(static f => f.FileId)
+            .Select(static g => g.First())
+            .ToArray();
+
+        Console.WriteLine($"  {uniqueFiles.Length} changed files detected (USN {state.LastUsn} → {newNextUsn})");
+
+        foreach (var fileRef in uniqueFiles)
+        {
+            ProcessFile(fileRef.FileId, hasher, resolver, deduper);
+        }
+
+        state.LastUsn = newNextUsn;
+        stateStore.Save(state);
+        hashTable.Flush();
+
+        Console.WriteLine($"  Stats: {deduper.OperationsPerformed} ops, {deduper.BytesDeduplicated / (1024 * 1024)} MB saved, {deduper.ErrorsEncountered} errors");
+    }
+
+    // Poll interval — wait a bit before checking again
+    if (shutdownEvent.WaitOne(2000))
     {
         break;
     }
@@ -137,11 +142,12 @@ while (!cts.Token.IsCancellationRequested)
 Console.WriteLine();
 Console.WriteLine("Shutting down...");
 hashTable.Flush();
-await stateStore.SaveAsync(state);
+stateStore.Save(state);
 Console.WriteLine($"Final stats: {deduper.OperationsPerformed} dedup ops, {deduper.BytesDeduplicated / (1024 * 1024)} MB saved, {deduper.ErrorsEncountered} errors");
+return;
 
 // --- Helper ---
-static int ProcessFile(FileId128 fileId, IBlockHasher hasher, IDuplicateResolver resolver, IDedupAgent deduper)
+static int ProcessFile(FILE_ID_128 fileId, IBlockHasher hasher, IDuplicateResolver resolver, IDedupAgent deduper)
 {
     var count = 0;
     foreach (var (existing, candidate) in hasher.HashFile(fileId))

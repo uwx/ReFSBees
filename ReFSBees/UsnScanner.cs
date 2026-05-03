@@ -188,19 +188,19 @@ public sealed class UsnScanner : IUsnScanner
     {
         var majorVersion = *(ushort*)(pBuf + offset + 4);
         uint attrs;
-        FileId128 fileId;
+        FILE_ID_128 fileId;
         long frn = 0;
 
         if (majorVersion == 3)
         {
             var fileIdSpan = new ReadOnlySpan<byte>(pBuf + offset + 8, 16);
-            fileId = new FileId128(fileIdSpan);
+            fileId = new FILE_ID_128(fileIdSpan);
             attrs = *(uint*)(pBuf + offset + 52);
         }
         else if (majorVersion == 2)
         {
             frn = *(long*)(pBuf + offset + 8);
-            fileId = new FileId128(frn, 0);
+            fileId = new FILE_ID_128(frn, 0);
             attrs = *(uint*)(pBuf + offset + 52);
         }
         else

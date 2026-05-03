@@ -2,13 +2,13 @@ using System.Runtime.InteropServices;
 using Windows.Win32.Foundation;
 using Windows.Win32.Storage.FileSystem;
 using Windows.Win32.System.Ioctl;
+using Microsoft.Win32.SafeHandles;
 using static Windows.Win32.PInvoke;
 
 namespace ReFSBees;
 
-public sealed class DedupAgent : IDedupAgent
+public sealed class DedupAgent(IVolumeHandle volume) : IDedupAgent
 {
-    private readonly IVolumeHandle _volume;
     private long _bytesDeduplicated;
     private int _operationsPerformed;
     private int _errorsEncountered;
@@ -20,24 +20,19 @@ public sealed class DedupAgent : IDedupAgent
     // 4 GB max per block clone operation
     private const long MaxCloneSize = 4L * 1024 * 1024 * 1024 - 4096;
 
-    public DedupAgent(IVolumeHandle volume)
-    {
-        _volume = volume;
-    }
-
     public bool Deduplicate(DedupRequest request)
     {
-        var clusterSize = _volume.ClusterSize;
+        var clusterSize = volume.ClusterSize;
 
         // Open both files for reading + writing
         // Source file needs read access, dest needs read+write
         using var sourceHandle = FileHelper.OpenById(
-            _volume.Handle, request.SourceFileId,
+            volume.Handle, request.SourceFileId,
             (uint)GENERIC_ACCESS_RIGHTS.GENERIC_READ,
             FILE_SHARE_MODE.FILE_SHARE_READ | FILE_SHARE_MODE.FILE_SHARE_WRITE | FILE_SHARE_MODE.FILE_SHARE_DELETE);
 
         using var destHandle = FileHelper.OpenById(
-            _volume.Handle, request.DestFileId,
+            volume.Handle, request.DestFileId,
             (uint)(GENERIC_ACCESS_RIGHTS.GENERIC_READ | GENERIC_ACCESS_RIGHTS.GENERIC_WRITE),
             FILE_SHARE_MODE.FILE_SHARE_READ | FILE_SHARE_MODE.FILE_SHARE_WRITE | FILE_SHARE_MODE.FILE_SHARE_DELETE);
 
@@ -113,14 +108,20 @@ public sealed class DedupAgent : IDedupAgent
         }
     }
 
+    private static readonly ThreadLocal<(byte[], byte[])> _4kClusterBuf = new(static () => (new byte[4096], new byte[4096]));
+    private static readonly ThreadLocal<(byte[], byte[])> _64kClusterBuf = new(static () => (new byte[65536], new byte[65536]));
     private bool VerifyContentMatch(
-        Microsoft.Win32.SafeHandles.SafeFileHandle source,
-        Microsoft.Win32.SafeHandles.SafeFileHandle dest,
+        SafeFileHandle source,
+        SafeFileHandle dest,
         DedupRequest request)
     {
-        var clusterSize = _volume.ClusterSize;
-        var buf1 = new byte[clusterSize];
-        var buf2 = new byte[clusterSize];
+        var clusterSize = volume.ClusterSize;
+        var (buf1, buf2) = clusterSize switch
+        {
+            4096 => _4kClusterBuf.Value!,
+            65536 => _64kClusterBuf.Value!,
+            _ => (new byte[clusterSize], new byte[clusterSize])
+        };
 
         for (long off = 0; off < request.Length; off += clusterSize)
         {
@@ -136,11 +137,11 @@ public sealed class DedupAgent : IDedupAgent
     }
 
     private void ReconcileSparse(
-        Microsoft.Win32.SafeHandles.SafeFileHandle source,
-        Microsoft.Win32.SafeHandles.SafeFileHandle dest,
+        SafeFileHandle source,
+        SafeFileHandle dest,
         DedupRequest request)
     {
-        var clusterSize = _volume.ClusterSize;
+        var clusterSize = volume.ClusterSize;
         var srcRanges = FileHelper.QueryAllocatedRanges(source, request.SourceOffset, request.Length);
         var destRanges = FileHelper.QueryAllocatedRanges(dest, request.DestOffset, request.Length);
 
@@ -185,62 +186,55 @@ public sealed class DedupAgent : IDedupAgent
         }
     }
 
-    private static List<(long Offset, long Length)> ComputeHoles(
-        List<(long Offset, long Length)> allocatedRanges,
+    private static IEnumerable<(long Offset, long Length)> ComputeHoles(
+        IEnumerable<(long Offset, long Length)> allocatedRanges,
         long regionStart, long regionLength)
     {
-        var holes = new List<(long, long)>();
         var current = regionStart;
         var regionEnd = regionStart + regionLength;
 
-        foreach (var (offset, length) in allocatedRanges.OrderBy(r => r.Offset))
+        foreach (var (offset, length) in allocatedRanges.OrderBy(static r => r.Offset))
         {
             if (offset > current)
             {
-                holes.Add((current, Math.Min(offset, regionEnd) - current));
+                yield return (current, Math.Min(offset, regionEnd) - current);
             }
             current = Math.Max(current, offset + length);
         }
 
         if (current < regionEnd)
         {
-            holes.Add((current, regionEnd - current));
+            yield return (current, regionEnd - current);
         }
-
-        return holes;
     }
 
-    private bool ExecuteClone(
-        Microsoft.Win32.SafeHandles.SafeFileHandle source,
-        Microsoft.Win32.SafeHandles.SafeFileHandle dest,
+    private static unsafe bool ExecuteClone(
+        SafeFileHandle source,
+        SafeFileHandle dest,
         long srcOffset, long dstOffset, long length)
     {
-        unsafe
+        var dupData = new DUPLICATE_EXTENTS_DATA
         {
-            // DUPLICATE_EXTENTS_DATA: FileHandle(8) + SourceFileOffset(8) + TargetFileOffset(8) + ByteCount(8) = 32
-            var dupData = new DUPLICATE_EXTENTS_DATA
-            {
-                FileHandle = (HANDLE)source.DangerousGetHandle(),
-                SourceFileOffset = srcOffset,
-                TargetFileOffset = dstOffset,
-                ByteCount = length,
-            };
+            FileHandle = (HANDLE)source.DangerousGetHandle(),
+            SourceFileOffset = srcOffset,
+            TargetFileOffset = dstOffset,
+            ByteCount = length,
+        };
 
-            uint bytesReturned;
-            if (!DeviceIoControl(
+        uint bytesReturned;
+        if (!DeviceIoControl(
                 (HANDLE)dest.DangerousGetHandle(),
                 FSCTL_DUPLICATE_EXTENTS_TO_FILE,
                 &dupData, (uint)sizeof(DUPLICATE_EXTENTS_DATA),
                 null, 0,
                 &bytesReturned,
                 null))
-            {
-                var err = Marshal.GetLastPInvokeError();
-                Console.Error.WriteLine($"  FSCTL_DUPLICATE_EXTENTS_TO_FILE failed: {err}");
-                return false;
-            }
-
-            return true;
+        {
+            var err = Marshal.GetLastPInvokeError();
+            Console.Error.WriteLine($"  FSCTL_DUPLICATE_EXTENTS_TO_FILE failed: {Marshal.GetExceptionForHR(err)}");
+            return false;
         }
+
+        return true;
     }
 }

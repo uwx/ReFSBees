@@ -7,12 +7,12 @@ public sealed class StateStore(string stateDirectory) : IStateStore
 {
     private readonly string _filePath = Path.Combine(stateDirectory, "refsbees-state.json");
 
-    public async ValueTask<ScanState> LoadAsync(CancellationToken cancellationToken = default)
+    public ScanState Load()
     {
         try
         {
-            await using var stream = File.OpenRead(_filePath);
-            return await JsonSerializer.DeserializeAsync<ScanState>(stream, ReFSBeesSerializationContext.Default.ScanState, cancellationToken)
+            using var stream = File.OpenRead(_filePath);
+            return JsonSerializer.Deserialize<ScanState>(stream, ReFSBeesSerializationContext.Default.ScanState)
                    ?? new ScanState();
         }
         catch (FileNotFoundException)
@@ -21,12 +21,12 @@ public sealed class StateStore(string stateDirectory) : IStateStore
         }
     }
 
-    public async ValueTask SaveAsync(ScanState state, CancellationToken cancellationToken = default)
+    public void Save(ScanState state)
     {
         // Write to temp file then rename for atomicity
         var tmpPath = $"{_filePath}.tmp_{Stopwatch.GetTimestamp()}";
-        await using (var stream = File.Open(tmpPath, FileMode.Create))
-            await JsonSerializer.SerializeAsync(stream, state, ReFSBeesSerializationContext.Default.ScanState, cancellationToken);
+        using (var stream = File.Open(tmpPath, FileMode.Create))
+            JsonSerializer.Serialize(stream, state, ReFSBeesSerializationContext.Default.ScanState);
         File.Move(tmpPath, _filePath, overwrite: true);
     }
 }

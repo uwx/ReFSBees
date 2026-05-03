@@ -48,6 +48,7 @@ BlockHasher.cs
 DedupAgent.cs
 DuplicateResolver.cs
 FileHelper.cs
+FILE_ID_128.cs
 HashTable.cs
 Interfaces.cs
 obj/Debug/net11.0-windows/

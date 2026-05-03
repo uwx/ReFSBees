@@ -1,4 +1,6 @@
 using System.IO.MemoryMappedFiles;
+using System.Runtime.CompilerServices;
+using Windows.Win32.Storage.FileSystem;
 using Microsoft.Win32.SafeHandles;
 
 namespace ReFSBees;
@@ -43,21 +45,25 @@ public sealed class HashTable : IHashTable
         _viewHandle = _view.SafeMemoryMappedViewHandle;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private int GetBucketIndex(ulong hash)
     {
         return (int)(hash % (ulong)_bucketCount);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static ulong GetBucketOffset(int bucketIndex)
     {
         return (ulong)bucketIndex * BucketSize;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private HashEntry ReadEntry(ulong offset)
     {
         return _viewHandle.Read<HashEntry>(offset);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void WriteEntry(ulong offset, HashEntry entry)
     {
         _viewHandle.Write(offset, entry);
@@ -102,7 +108,7 @@ public sealed class HashTable : IHashTable
         return evicted;
     }
 
-    public void Promote(ulong hash, FileId128 fileId, long offset)
+    public void Promote(ulong hash, FILE_ID_128 fileId, long offset)
     {
         var bucketIdx = GetBucketIndex(hash);
         var bucketOffset = GetBucketOffset(bucketIdx);

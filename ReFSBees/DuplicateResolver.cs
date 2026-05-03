@@ -1,22 +1,15 @@
 namespace ReFSBees;
 
-public sealed class DuplicateResolver : IDuplicateResolver
+public sealed class DuplicateResolver(IVolumeHandle volume, IHashTable hashTable) : IDuplicateResolver
 {
-    private readonly IVolumeHandle _volume;
-    private readonly IHashTable _hashTable;
-
-    public DuplicateResolver(IVolumeHandle volume, IHashTable hashTable)
-    {
-        _volume = volume;
-        _hashTable = hashTable;
-    }
-
+    private static readonly ThreadLocal<(byte[], byte[])> _4kClusterBuf = new(static () => (new byte[4096], new byte[4096]));
+    private static readonly ThreadLocal<(byte[], byte[])> _64kClusterBuf = new(static () => (new byte[65536], new byte[65536]));
     public DedupRequest? Resolve(HashEntry existing, HashEntry candidate)
     {
-        var clusterSize = _volume.ClusterSize;
+        var clusterSize = volume.ClusterSize;
 
-        using var existingHandle = FileHelper.OpenById(_volume.Handle, existing.FileId);
-        using var candidateHandle = FileHelper.OpenById(_volume.Handle, candidate.FileId);
+        using var existingHandle = FileHelper.OpenById(volume.Handle, existing.FileId);
+        using var candidateHandle = FileHelper.OpenById(volume.Handle, candidate.FileId);
 
         if (existingHandle is null || candidateHandle is null)
             return null;
@@ -28,8 +21,12 @@ public sealed class DuplicateResolver : IDuplicateResolver
             return null;
 
         // Verify the initial block match with content comparison
-        var buf1 = new byte[clusterSize];
-        var buf2 = new byte[clusterSize];
+        var (buf1, buf2) = clusterSize switch
+        {
+            4096 => _4kClusterBuf.Value!,
+            65536 => _64kClusterBuf.Value!,
+            _ => (new byte[clusterSize], new byte[clusterSize])
+        };
 
         if (!FileHelper.ReadBlock(existingHandle, buf1, existing.Offset) ||
             !FileHelper.ReadBlock(candidateHandle, buf2, candidate.Offset))
@@ -83,16 +80,11 @@ public sealed class DuplicateResolver : IDuplicateResolver
         }
 
         // Promote the existing entry in the hash table (it produced a real match)
-        _hashTable.Promote(existing.Hash, existing.FileId, existing.Offset);
+        hashTable.Promote(existing.Hash, existing.FileId, existing.Offset);
 
         // Canonical order: source = lower FileId (for lock ordering in DedupAgent)
-        if (existing.FileId.CompareTo(candidate.FileId) <= 0)
-        {
-            return new DedupRequest(existing.FileId, candidate.FileId, matchStart, matchStartCand, matchLength);
-        }
-        else
-        {
-            return new DedupRequest(candidate.FileId, existing.FileId, matchStartCand, matchStart, matchLength);
-        }
+        return existing.FileId.CompareTo(candidate.FileId) <= 0
+            ? new DedupRequest(existing.FileId, candidate.FileId, matchStart, matchStartCand, matchLength)
+            : new DedupRequest(candidate.FileId, existing.FileId, matchStartCand, matchStart, matchLength);
     }
 }

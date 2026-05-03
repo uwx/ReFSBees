@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
 using Windows.Win32.Foundation;
@@ -14,118 +15,102 @@ public static class FileHelper
 
     private const int ERROR_MORE_DATA = 234;
 
-    public static SafeFileHandle? OpenById(SafeFileHandle volumeHandle, FileId128 fileId)
+    public static SafeFileHandle? OpenById(SafeFileHandle volumeHandle, FILE_ID_128 fileId)
         => OpenById(volumeHandle, fileId, (uint)GENERIC_ACCESS_RIGHTS.GENERIC_READ, AllShare);
 
-    public static SafeFileHandle? OpenById(SafeFileHandle volumeHandle, FileId128 fileId,
+    public static SafeFileHandle? OpenById(SafeFileHandle volumeHandle, FILE_ID_128 fileId,
         uint access, FILE_SHARE_MODE share)
     {
-        Span<byte> idBytes = stackalloc byte[16];
-        fileId.WriteTo(idBytes);
-
-        unsafe
+        var descriptor = new FILE_ID_DESCRIPTOR
         {
-            Span<byte> descriptor = stackalloc byte[24];
-            BitConverter.TryWriteBytes(descriptor, 24u);
-            BitConverter.TryWriteBytes(descriptor[4..], 2u); // ExtendedFileIdType
-            idBytes.CopyTo(descriptor[8..]);
-
-            fixed (byte* pDesc = descriptor)
+            dwSize = 24,
+            Type = FILE_ID_TYPE.FileIdType,
+            Anonymous = new FILE_ID_DESCRIPTOR._Anonymous_e__Union()
             {
-                var handle = OpenFileById(
-                    volumeHandle,
-                    in *(FILE_ID_DESCRIPTOR*)pDesc,
-                    access,
-                    share,
-                    null,
-                    FILE_FLAGS_AND_ATTRIBUTES.FILE_FLAG_BACKUP_SEMANTICS);
-
-                if (handle.IsInvalid)
-                    return null;
-
-                return handle;
+                ExtendedFileId = fileId
             }
-        }
+        };
+
+        var handle = OpenFileById(
+            volumeHandle,
+            in descriptor,
+            access,
+            share,
+            null,
+            FILE_FLAGS_AND_ATTRIBUTES.FILE_FLAG_BACKUP_SEMANTICS);
+
+        if (handle.IsInvalid)
+            return null;
+
+        return handle;
     }
 
-    public static FileId128? GetFileId(SafeFileHandle handle)
+    public static unsafe FILE_ID_128? GetFileId(SafeFileHandle handle)
     {
-        unsafe
-        {
-            Span<byte> buf = stackalloc byte[24];
-            fixed (byte* pBuf = buf)
-            {
-                if (!GetFileInformationByHandleEx(
-                    (HANDLE)handle.DangerousGetHandle(),
-                    FILE_INFO_BY_HANDLE_CLASS.FileIdInfo,
-                    pBuf, (uint)buf.Length))
-                    return null;
+        FILE_ID_INFO buf;
+        if (!GetFileInformationByHandleEx(
+            (HANDLE)handle.DangerousGetHandle(),
+            FILE_INFO_BY_HANDLE_CLASS.FileIdInfo,
+            &buf, (uint)sizeof(FILE_ID_INFO)))
+            return null;
 
-                return new FileId128(buf[8..24]);
-            }
-        }
+        return buf.FileId;
     }
 
-    public static long GetFileSize(SafeFileHandle handle)
+    public static unsafe long GetFileSize(SafeFileHandle handle)
     {
-        unsafe
-        {
-            Span<byte> buf = stackalloc byte[24];
-            fixed (byte* pBuf = buf)
-            {
-                if (!GetFileInformationByHandleEx(
-                    (HANDLE)handle.DangerousGetHandle(),
-                    FILE_INFO_BY_HANDLE_CLASS.FileStandardInfo,
-                    pBuf, (uint)buf.Length))
-                    return -1;
+        FILE_STANDARD_INFO buf;
+        if (!GetFileInformationByHandleEx(
+                (HANDLE)handle.DangerousGetHandle(),
+                FILE_INFO_BY_HANDLE_CLASS.FileStandardInfo,
+                &buf, (uint)sizeof(FILE_STANDARD_INFO)))
+            return -1;
 
-                return *(long*)(pBuf + 8); // EndOfFile
-            }
-        }
+        return buf.EndOfFile;
     }
 
-    public static List<(long Offset, long Length)> QueryAllocatedRanges(SafeFileHandle handle, long offset, long length)
-    {
-        var result = new List<(long, long)>();
+    private const int MaxRanges = 1024;
 
+    private static readonly ThreadLocal<FILE_ALLOCATED_RANGE_BUFFER[]> QueryAllocatedRangesOutBuf =
+        new(static () => new FILE_ALLOCATED_RANGE_BUFFER[MaxRanges]);
+    public static IEnumerable<(long Offset, long Length)> QueryAllocatedRanges(SafeFileHandle handle, long offset, long length)
+    {
+        var inputRange = new FILE_ALLOCATED_RANGE_BUFFER
+        {
+            FileOffset = offset,
+            Length = length
+        };
+
+        var outBuf = QueryAllocatedRangesOutBuf.Value!;
+
+        BOOL success;
+        uint bytesReturned;
         unsafe
         {
-            var inputRange = new FILE_ALLOCATED_RANGE_BUFFER
-            {
-                FileOffset = offset,
-                Length = length
-            };
-
-            const int maxRanges = 1024;
-            var outBuf = new FILE_ALLOCATED_RANGE_BUFFER[maxRanges];
-
             fixed (FILE_ALLOCATED_RANGE_BUFFER* pOut = outBuf)
             {
-                uint bytesReturned;
-                var success = Windows.Win32.PInvoke.DeviceIoControl(
+                success = DeviceIoControl(
                     (HANDLE)handle.DangerousGetHandle(),
                     FSCTL_QUERY_ALLOCATED_RANGES,
-                    &inputRange, (uint)sizeof(FILE_ALLOCATED_RANGE_BUFFER),
-                    pOut, (uint)(maxRanges * sizeof(FILE_ALLOCATED_RANGE_BUFFER)),
+                    &inputRange, (uint)sizeof(FILE_ALLOCATED_RANGE_BUFFER), // in
+                    pOut, (uint)(MaxRanges * sizeof(FILE_ALLOCATED_RANGE_BUFFER)), // out
                     &bytesReturned,
                     null);
-
-                if (!success)
-                {
-                    var err = Marshal.GetLastPInvokeError();
-                    if (err != ERROR_MORE_DATA)
-                        return result;
-                }
-
-                var count = bytesReturned / sizeof(FILE_ALLOCATED_RANGE_BUFFER);
-                for (int i = 0; i < count; i++)
-                {
-                    result.Add((pOut[i].FileOffset, pOut[i].Length));
-                }
             }
         }
 
-        return result;
+        if (!success)
+        {
+            var err = Marshal.GetLastPInvokeError();
+            if (err != ERROR_MORE_DATA)
+                yield break;
+        }
+
+        var count = bytesReturned / Unsafe.SizeOf<FILE_ALLOCATED_RANGE_BUFFER>();
+        for (var i = 0; i < count; i++)
+        {
+            yield return (outBuf[i].FileOffset, outBuf[i].Length);
+        }
     }
 
     public static bool SetSparse(SafeFileHandle handle)
@@ -134,7 +119,7 @@ public static class FileHelper
         {
             int setSparse = 1;
             uint bytesReturned;
-            return Windows.Win32.PInvoke.DeviceIoControl(
+            return DeviceIoControl(
                 (HANDLE)handle.DangerousGetHandle(),
                 FSCTL_SET_SPARSE,
                 &setSparse, sizeof(int),
@@ -144,76 +129,66 @@ public static class FileHelper
         }
     }
 
-    public static bool SetZeroData(SafeFileHandle handle, long offset, long length)
+    public static unsafe bool SetZeroData(SafeFileHandle handle, long offset, long length)
     {
-        unsafe
+        var buf = new FILE_ZERO_DATA_INFORMATION()
         {
-            Span<byte> buf = stackalloc byte[16];
-            fixed (byte* pBuf = buf)
-            {
-                *(long*)pBuf = offset;
-                *(long*)(pBuf + 8) = offset + length;
-
-                uint bytesReturned;
-                return Windows.Win32.PInvoke.DeviceIoControl(
-                    (HANDLE)handle.DangerousGetHandle(),
-                    FSCTL_SET_ZERO_DATA,
-                    pBuf, 16u,
-                    null, 0,
-                    &bytesReturned,
-                    null);
-            }
-        }
+            FileOffset = offset,
+            BeyondFinalZero = offset + length
+        };
+            
+        uint bytesReturned;
+        return DeviceIoControl(
+            (HANDLE)handle.DangerousGetHandle(),
+            FSCTL_SET_ZERO_DATA,
+            &buf, (uint)sizeof(FILE_ZERO_DATA_INFORMATION),
+            null, 0,
+            &bytesReturned,
+            null);
     }
 
-    public static bool LockRange(SafeFileHandle handle, long offset, long length)
+    public static unsafe bool LockRange(SafeFileHandle handle, long offset, long length)
     {
-        unsafe
-        {
-            var overlapped = new System.Threading.NativeOverlapped
-            {
-                OffsetLow = (int)(offset & 0xFFFFFFFF),
-                OffsetHigh = (int)(offset >> 32),
-            };
-
-            return LockFileEx(
-                (HANDLE)handle.DangerousGetHandle(),
-                LOCK_FILE_FLAGS.LOCKFILE_EXCLUSIVE_LOCK | LOCK_FILE_FLAGS.LOCKFILE_FAIL_IMMEDIATELY,
-                0,
-                (uint)(length & 0xFFFFFFFF),
-                (uint)(length >> 32),
-                &overlapped);
-        }
-    }
-
-    public static bool UnlockRange(SafeFileHandle handle, long offset, long length)
-    {
-        unsafe
-        {
-            var overlapped = new System.Threading.NativeOverlapped
-            {
-                OffsetLow = (int)(offset & 0xFFFFFFFF),
-                OffsetHigh = (int)(offset >> 32),
-            };
-
-            return UnlockFileEx(
-                (HANDLE)handle.DangerousGetHandle(),
-                0,
-                (uint)(length & 0xFFFFFFFF),
-                (uint)(length >> 32),
-                &overlapped);
-        }
-    }
-
-    public static bool ReadBlock(SafeFileHandle handle, byte[] buffer, long offset)
-    {
-        var overlapped = new System.Threading.NativeOverlapped
+        var overlapped = new NativeOverlapped
         {
             OffsetLow = (int)(offset & 0xFFFFFFFF),
             OffsetHigh = (int)(offset >> 32),
         };
 
-        if (!ReadFile(handle, buffer.AsSpan(), out var bytesRead, ref overlapped))
+        return LockFileEx(
+            (HANDLE)handle.DangerousGetHandle(),
+            LOCK_FILE_FLAGS.LOCKFILE_EXCLUSIVE_LOCK | LOCK_FILE_FLAGS.LOCKFILE_FAIL_IMMEDIATELY,
+            0,
+            (uint)(length & 0xFFFFFFFF),
+            (uint)(length >> 32),
+            &overlapped);
+    }
+
+    public static unsafe bool UnlockRange(SafeFileHandle handle, long offset, long length)
+    {
+        var overlapped = new NativeOverlapped
+        {
+            OffsetLow = (int)(offset & 0xFFFFFFFF),
+            OffsetHigh = (int)(offset >> 32),
+        };
+
+        return UnlockFileEx(
+            (HANDLE)handle.DangerousGetHandle(),
+            0,
+            (uint)(length & 0xFFFFFFFF),
+            (uint)(length >> 32),
+            &overlapped);
+    }
+
+    public static bool ReadBlock(SafeFileHandle handle, Span<byte> buffer, long offset)
+    {
+        var overlapped = new NativeOverlapped
+        {
+            OffsetLow = (int)(offset & 0xFFFFFFFF),
+            OffsetHigh = (int)(offset >> 32),
+        };
+
+        if (!ReadFile(handle, buffer, out var bytesRead, ref overlapped))
             return false;
 
         return bytesRead == buffer.Length;
