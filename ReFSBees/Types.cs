@@ -1,9 +1,13 @@
+using System.Runtime.InteropServices;
+using System.Text.Json.Serialization;
+
 namespace ReFSBees;
 
 /// <summary>
 /// Represents an entry in the hash table: hash + file identity + offset.
 /// </summary>
-public record struct HashEntry(ulong Hash, FileId128 FileId, long Offset)
+[StructLayout(LayoutKind.Sequential, Pack = 8, Size = 32)]
+public readonly record struct HashEntry(ulong Hash, FileId128 FileId, long Offset)
 {
     public bool IsEmpty => Hash == 0 && FileId.IsEmpty && Offset == 0;
 }
@@ -11,8 +15,12 @@ public record struct HashEntry(ulong Hash, FileId128 FileId, long Offset)
 /// <summary>
 /// 128-bit file ID wrapper for FILE_ID_128.
 /// </summary>
+[StructLayout(LayoutKind.Sequential, Pack = 8, Size = 16)]
 public readonly record struct FileId128 : IComparable<FileId128>
 {
+    public long LowPart => _lo;
+    public long HighPart => _hi;
+    
     private readonly long _lo;
     private readonly long _hi;
 
@@ -48,12 +56,12 @@ public readonly record struct FileId128 : IComparable<FileId128>
 /// <summary>
 /// Describes a file reference discovered by the USN scanner.
 /// </summary>
-public record struct FileReference(long FileReferenceNumber, FileId128 FileId);
+public readonly record struct FileReference(long FileReferenceNumber, FileId128 FileId);
 
 /// <summary>
 /// Describes a verified duplicate region ready for block cloning.
 /// </summary>
-public record struct DedupRequest(
+public readonly record struct DedupRequest(
     FileId128 SourceFileId,
     FileId128 DestFileId,
     long SourceOffset,
@@ -70,3 +78,7 @@ public class ScanState
     public bool InitialScanComplete { get; set; }
     public long InitialScanCursor { get; set; }
 }
+
+[JsonSerializable(typeof(ScanState))]
+[JsonSourceGenerationOptions(WriteIndented = true)]
+public partial class ReFSBeesSerializationContext : JsonSerializerContext;

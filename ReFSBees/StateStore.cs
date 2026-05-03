@@ -1,31 +1,32 @@
+using System.Diagnostics;
 using System.Text.Json;
 
 namespace ReFSBees;
 
-public sealed class StateStore : IStateStore
+public sealed class StateStore(string stateDirectory) : IStateStore
 {
-    private readonly string _filePath;
+    private readonly string _filePath = Path.Combine(stateDirectory, "refsbees-state.json");
 
-    public StateStore(string stateDirectory)
+    public async ValueTask<ScanState> LoadAsync(CancellationToken cancellationToken = default)
     {
-        _filePath = Path.Combine(stateDirectory, "refsbees-state.json");
-    }
-
-    public ScanState Load()
-    {
-        if (!File.Exists(_filePath))
+        try
+        {
+            await using var stream = File.OpenRead(_filePath);
+            return await JsonSerializer.DeserializeAsync<ScanState>(stream, ReFSBeesSerializationContext.Default.ScanState, cancellationToken)
+                   ?? new ScanState();
+        }
+        catch (FileNotFoundException)
+        {
             return new ScanState();
-
-        var json = File.ReadAllText(_filePath);
-        return JsonSerializer.Deserialize<ScanState>(json) ?? new ScanState();
+        }
     }
 
-    public void Save(ScanState state)
+    public async ValueTask SaveAsync(ScanState state, CancellationToken cancellationToken = default)
     {
-        var json = JsonSerializer.Serialize(state, new JsonSerializerOptions { WriteIndented = true });
         // Write to temp file then rename for atomicity
-        var tmpPath = _filePath + ".tmp";
-        File.WriteAllText(tmpPath, json);
+        var tmpPath = $"{_filePath}.tmp_{Stopwatch.GetTimestamp()}";
+        await using (var stream = File.Open(tmpPath, FileMode.Create))
+            await JsonSerializer.SerializeAsync(stream, state, ReFSBeesSerializationContext.Default.ScanState, cancellationToken);
         File.Move(tmpPath, _filePath, overwrite: true);
     }
 }

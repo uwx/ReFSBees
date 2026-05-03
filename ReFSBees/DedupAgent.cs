@@ -228,7 +228,7 @@ public sealed class DedupAgent : IDedupAgent
 
             uint bytesReturned;
             if (!DeviceIoControl(
-                dest,
+                (HANDLE)dest.DangerousGetHandle(),
                 FSCTL_DUPLICATE_EXTENTS_TO_FILE,
                 &dupData, (uint)sizeof(DUPLICATE_EXTENTS_DATA),
                 null, 0,

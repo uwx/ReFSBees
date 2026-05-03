@@ -26,11 +26,14 @@ public sealed class UsnScanner : IUsnScanner
     public (ulong JournalId, long FirstUsn, long NextUsn) QueryJournal()
     {
         var outBuf = new byte[128];
-        if (!DeviceIoControl(_volume.Handle, FSCTL_QUERY_USN_JOURNAL,
-            ReadOnlySpan<byte>.Empty, outBuf.AsSpan(), out var bytesReturned, null))
+        unsafe
         {
-            throw new InvalidOperationException(
-                $"FSCTL_QUERY_USN_JOURNAL failed: {Marshal.GetLastPInvokeError()}");
+            if (!DeviceIoControl(_volume.Handle, FSCTL_QUERY_USN_JOURNAL,
+                ReadOnlySpan<byte>.Empty, outBuf.AsSpan(), out var bytesReturned, null))
+            {
+                throw new InvalidOperationException(
+                    $"FSCTL_QUERY_USN_JOURNAL failed: {Marshal.GetLastPInvokeError()}");
+            }
         }
 
         var journalId = BitConverter.ToUInt64(outBuf, 0);
@@ -135,10 +138,10 @@ public sealed class UsnScanner : IUsnScanner
 
         unsafe
         {
-            fixed (READ_USN_JOURNAL_DATA_V1* pInput = &readData)
             fixed (byte* pOut = outBuf)
             {
                 uint bytesReturned;
+                READ_USN_JOURNAL_DATA_V1* pInput = &readData;
                 if (!Windows.Win32.PInvoke.DeviceIoControl(
                     (HANDLE)_volume.Handle.DangerousGetHandle(),
                     FSCTL_READ_USN_JOURNAL,

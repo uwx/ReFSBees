@@ -116,6 +116,6 @@ public interface IDedupAgent
 /// </summary>
 public interface IStateStore
 {
-    ScanState Load();
-    void Save(ScanState state);
+    ValueTask<ScanState> LoadAsync(CancellationToken cancellationToken = default);
+    ValueTask SaveAsync(ScanState state, CancellationToken cancellationToken = default);
 }

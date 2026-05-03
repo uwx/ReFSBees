@@ -5,9 +5,9 @@ var driveLetter = args.Length > 0 ? args[0] : "Z:";
 var hashTableSizeMB = 128; // 128 MB hash table (~4M entries)
 var hashTableSize = (long)hashTableSizeMB * 1024 * 1024;
 
-Console.WriteLine($"ReFSBees — Best-Effort Deduplication for ReFS");
+Console.WriteLine($"ReFSBees - Best-Effort Deduplication for ReFS");
 Console.WriteLine($"  Volume:     {driveLetter}");
-Console.WriteLine($"  Hash table: {hashTableSizeMB} MB");
+Console.WriteLine($"  Hash table: {hashTableSizeMB} MB. This fits {hashTableSize / 32} entries.");
 
 // --- Initialize components ---
 using var volume = new VolumeHandle(driveLetter);
@@ -24,7 +24,7 @@ var deduper = new DedupAgent(volume);
 var stateStore = new StateStore(volume.StateDirectory);
 
 // --- Load state ---
-var state = stateStore.Load();
+var state = await stateStore.LoadAsync();
 Console.WriteLine();
 
 // --- Validate journal ---
@@ -57,7 +57,7 @@ if (!state.InitialScanComplete)
             Console.Write($"\r  Scanned {fileCount} files, {deduper.OperationsPerformed} dedup ops, {deduper.BytesDeduplicated / (1024 * 1024)} MB saved");
             // Periodic state save
             state.InitialScanCursor = fileRef.FileReferenceNumber;
-            stateStore.Save(state);
+            await stateStore.SaveAsync(state);
             hashTable.Flush();
         }
 
@@ -70,7 +70,7 @@ if (!state.InitialScanComplete)
     // Save the current journal position so incremental starts from here
     (_, _, nextUsn) = scanner.QueryJournal();
     state.LastUsn = nextUsn;
-    stateStore.Save(state);
+    await stateStore.SaveAsync(state);
     hashTable.Flush();
 
     Console.WriteLine($"  Initial scan complete. {dedupCount} duplicate regions found.");
@@ -89,43 +89,43 @@ Console.CancelKeyPress += (_, e) =>
 
 while (!cts.Token.IsCancellationRequested)
 {
-    // Re-validate journal
-    var (currentJournalId, _, _) = scanner.QueryJournal();
-    if (currentJournalId != state.JournalId)
-    {
-        Console.WriteLine("  Journal ID changed — full re-scan required. Restart the daemon.");
-        break;
-    }
-
-    var changes = scanner.ReadJournalChanges(state.LastUsn, out var newNextUsn);
-    var changeList = changes.ToList();
-
-    if (changeList.Count > 0)
-    {
-        // Deduplicate changed file IDs (same file may appear multiple times in the journal)
-        var uniqueFiles = changeList
-            .GroupBy(f => f.FileId)
-            .Select(g => g.First())
-            .ToList();
-
-        Console.WriteLine($"  {uniqueFiles.Count} changed files detected (USN {state.LastUsn} → {newNextUsn})");
-
-        foreach (var fileRef in uniqueFiles)
-        {
-            ProcessFile(fileRef.FileId, hasher, resolver, deduper);
-        }
-
-        state.LastUsn = newNextUsn;
-        stateStore.Save(state);
-        hashTable.Flush();
-
-        Console.WriteLine($"  Stats: {deduper.OperationsPerformed} ops, {deduper.BytesDeduplicated / (1024 * 1024)} MB saved, {deduper.ErrorsEncountered} errors");
-    }
-
-    // Poll interval — wait a bit before checking again
     try
     {
-        Task.Delay(2000, cts.Token).Wait(cts.Token);
+        // Re-validate journal
+        var (currentJournalId, _, _) = scanner.QueryJournal();
+        if (currentJournalId != state.JournalId)
+        {
+            Console.WriteLine("  Journal ID changed — full re-scan required. Restart the daemon.");
+            break;
+        }
+
+        var changes = scanner.ReadJournalChanges(state.LastUsn, out var newNextUsn);
+        var changeList = changes.ToList();
+
+        if (changeList.Count > 0)
+        {
+            // Deduplicate changed file IDs (same file may appear multiple times in the journal)
+            var uniqueFiles = changeList
+                .GroupBy(f => f.FileId)
+                .Select(g => g.First())
+                .ToList();
+
+            Console.WriteLine($"  {uniqueFiles.Count} changed files detected (USN {state.LastUsn} → {newNextUsn})");
+
+            foreach (var fileRef in uniqueFiles)
+            {
+                ProcessFile(fileRef.FileId, hasher, resolver, deduper);
+            }
+
+            state.LastUsn = newNextUsn;
+            await stateStore.SaveAsync(state, cts.Token);
+            hashTable.Flush();
+
+            Console.WriteLine($"  Stats: {deduper.OperationsPerformed} ops, {deduper.BytesDeduplicated / (1024 * 1024)} MB saved, {deduper.ErrorsEncountered} errors");
+        }
+
+        // Poll interval — wait a bit before checking again
+        await Task.Delay(2000, cts.Token);
     }
     catch (OperationCanceledException)
     {
@@ -137,7 +137,7 @@ while (!cts.Token.IsCancellationRequested)
 Console.WriteLine();
 Console.WriteLine("Shutting down...");
 hashTable.Flush();
-stateStore.Save(state);
+await stateStore.SaveAsync(state);
 Console.WriteLine($"Final stats: {deduper.OperationsPerformed} dedup ops, {deduper.BytesDeduplicated / (1024 * 1024)} MB saved, {deduper.ErrorsEncountered} errors");
 
 // --- Helper ---

@@ -13,17 +13,17 @@ public sealed class VolumeHandle : IVolumeHandle
     public SafeFileHandle Handle { get; }
     public string StateDirectory { get; }
 
-    public VolumeHandle(string driveLetter)
+    public VolumeHandle(ReadOnlySpan<char> driveLetter, string? stateDirectory = null)
     {
         // Normalize to \\.\X: form
-        driveLetter = driveLetter.TrimEnd('\\', '/');
+        driveLetter = driveLetter.TrimEnd(['\\', '/']);
         if (driveLetter.Length == 1 || (driveLetter.Length == 2 && driveLetter[1] == ':'))
         {
             VolumePath = $@"\\.\{driveLetter.TrimEnd(':')}:";
         }
         else if (driveLetter.StartsWith(@"\\.\"))
         {
-            VolumePath = driveLetter;
+            VolumePath = driveLetter.ToString();
         }
         else
         {
@@ -38,16 +38,15 @@ public sealed class VolumeHandle : IVolumeHandle
             FILE_SHARE_MODE.FILE_SHARE_READ | FILE_SHARE_MODE.FILE_SHARE_WRITE,
             null,
             FILE_CREATION_DISPOSITION.OPEN_EXISTING,
-            FILE_FLAGS_AND_ATTRIBUTES.FILE_ATTRIBUTE_NORMAL,
-            null);
+            FILE_FLAGS_AND_ATTRIBUTES.FILE_ATTRIBUTE_NORMAL);
 
         if (Handle.IsInvalid)
-            throw new InvalidOperationException($"Failed to open volume {VolumePath}: {Marshal.GetLastPInvokeError()}");
+            throw new InvalidOperationException($"Failed to open volume {VolumePath}", Marshal.GetExceptionForHR(Marshal.GetLastPInvokeError()));
 
         ClusterSize = DetectClusterSize(letter);
 
         // Create state directory
-        StateDirectory = Path.Combine($@"{letter}\", ".refsbees");
+        StateDirectory = stateDirectory ?? Path.Combine($@"{letter}\", ".refsbees");
         Directory.CreateDirectory(StateDirectory);
     }
 
@@ -55,7 +54,7 @@ public sealed class VolumeHandle : IVolumeHandle
     {
         var root = rootPath.EndsWith('\\') ? rootPath : rootPath + "\\";
         if (!GetDiskFreeSpace(root, out var sectorsPerCluster, out var bytesPerSector, out _, out _))
-            throw new InvalidOperationException($"GetDiskFreeSpace failed: {Marshal.GetLastPInvokeError()}");
+            throw new InvalidOperationException("GetDiskFreeSpace failed", Marshal.GetExceptionForHR(Marshal.GetLastPInvokeError()));
         return (int)(sectorsPerCluster * bytesPerSector);
     }
 

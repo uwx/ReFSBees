@@ -177,7 +177,7 @@ public static class FileHelper
             };
 
             return LockFileEx(
-                handle,
+                (HANDLE)handle.DangerousGetHandle(),
                 LOCK_FILE_FLAGS.LOCKFILE_EXCLUSIVE_LOCK | LOCK_FILE_FLAGS.LOCKFILE_FAIL_IMMEDIATELY,
                 0,
                 (uint)(length & 0xFFFFFFFF),
@@ -197,7 +197,7 @@ public static class FileHelper
             };
 
             return UnlockFileEx(
-                handle,
+                (HANDLE)handle.DangerousGetHandle(),
                 0,
                 (uint)(length & 0xFFFFFFFF),
                 (uint)(length >> 32),

@@ -1,4 +1,5 @@
 using System.IO.MemoryMappedFiles;
+using Microsoft.Win32.SafeHandles;
 
 namespace ReFSBees;
 
@@ -18,6 +19,7 @@ public sealed class HashTable : IHashTable
     private readonly long _tableSize;
     private readonly int _bucketCount;
     private readonly string _filePath;
+    private readonly SafeMemoryMappedViewHandle _viewHandle;
 
     public HashTable(string filePath, long tableSize)
     {
@@ -36,9 +38,9 @@ public sealed class HashTable : IHashTable
             fs.SetLength(tableSize);
         }
 
-        _mmf = MemoryMappedFile.CreateFromFile(filePath, FileMode.Open, null, tableSize,
-            MemoryMappedFileAccess.ReadWrite);
+        _mmf = MemoryMappedFile.CreateFromFile(filePath, FileMode.Open, null, tableSize, MemoryMappedFileAccess.ReadWrite);
         _view = _mmf.CreateViewAccessor(0, tableSize, MemoryMappedFileAccess.ReadWrite);
+        _viewHandle = _view.SafeMemoryMappedViewHandle;
     }
 
     private int GetBucketIndex(ulong hash)
@@ -46,40 +48,19 @@ public sealed class HashTable : IHashTable
         return (int)(hash % (ulong)_bucketCount);
     }
 
-    private long GetBucketOffset(int bucketIndex)
+    private static ulong GetBucketOffset(int bucketIndex)
     {
-        return (long)bucketIndex * BucketSize;
+        return (ulong)bucketIndex * BucketSize;
     }
 
-    private HashEntry ReadEntry(long offset)
+    private HashEntry ReadEntry(ulong offset)
     {
-        var hash = _view.ReadUInt64(offset);
-        Span<byte> fileIdBytes = stackalloc byte[16];
-        ReadArray(_view, offset + 8, fileIdBytes);
-        var fileId = new FileId128(fileIdBytes);
-        var blockOffset = _view.ReadInt64(offset + 24);
-        return new HashEntry(hash, fileId, blockOffset);
+        return _viewHandle.Read<HashEntry>(offset);
     }
 
-    private static void ReadArray(MemoryMappedViewAccessor view, long position, Span<byte> buffer)
+    private void WriteEntry(ulong offset, HashEntry entry)
     {
-        for (int i = 0; i < buffer.Length; i++)
-            buffer[i] = view.ReadByte(position + i);
-    }
-
-    private void WriteEntry(long offset, HashEntry entry)
-    {
-        _view.Write(offset, entry.Hash);
-        Span<byte> fileIdBytes = stackalloc byte[16];
-        entry.FileId.WriteTo(fileIdBytes);
-        WriteArray(_view, offset + 8, fileIdBytes);
-        _view.Write(offset + 24, entry.Offset);
-    }
-
-    private static void WriteArray(MemoryMappedViewAccessor view, long position, ReadOnlySpan<byte> buffer)
-    {
-        for (int i = 0; i < buffer.Length; i++)
-            view.Write(position + i, buffer[i]);
+        _viewHandle.Write(offset, entry);
     }
 
     public HashEntry Lookup(ulong hash)
@@ -87,7 +68,7 @@ public sealed class HashTable : IHashTable
         var bucketIdx = GetBucketIndex(hash);
         var bucketOffset = GetBucketOffset(bucketIdx);
 
-        for (int i = 0; i < EntriesPerBucket; i++)
+        for (uint i = 0; i < EntriesPerBucket; i++)
         {
             var entry = ReadEntry(bucketOffset + i * EntrySize);
             if (entry.Hash == hash && !entry.IsEmpty)
@@ -103,13 +84,13 @@ public sealed class HashTable : IHashTable
         var bucketOffset = GetBucketOffset(bucketIdx);
 
         // Random insertion position within the bucket
-        var insertPos = Random.Shared.Next(0, EntriesPerBucket);
+        var insertPos = (uint)Random.Shared.Next(0, EntriesPerBucket);
 
         // Read the tail entry (will be evicted)
         var evicted = ReadEntry(bucketOffset + (EntriesPerBucket - 1) * EntrySize);
 
         // Shift entries from insertPos to end-1 down by one
-        for (int i = EntriesPerBucket - 1; i > insertPos; i--)
+        for (uint i = EntriesPerBucket - 1; i > insertPos; i--)
         {
             var prev = ReadEntry(bucketOffset + (i - 1) * EntrySize);
             WriteEntry(bucketOffset + i * EntrySize, prev);
@@ -127,13 +108,13 @@ public sealed class HashTable : IHashTable
         var bucketOffset = GetBucketOffset(bucketIdx);
 
         // Find the entry
-        for (int i = 0; i < EntriesPerBucket; i++)
+        for (uint i = 0; i < EntriesPerBucket; i++)
         {
             var entry = ReadEntry(bucketOffset + i * EntrySize);
             if (entry.Hash == hash && entry.FileId == fileId && entry.Offset == offset)
             {
                 // Shift entries 0..i-1 down by one
-                for (int j = i; j > 0; j--)
+                for (uint j = i; j > 0; j--)
                 {
                     var prev = ReadEntry(bucketOffset + (j - 1) * EntrySize);
                     WriteEntry(bucketOffset + j * EntrySize, prev);
