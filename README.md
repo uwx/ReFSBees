@@ -1,0 +1,80 @@
+# ReFSBees
+
+**Best-Effort Extent-Same for ReFS** — a block-level userspace deduplication agent for the Windows Resilient File System (ReFS).
+
+ReFSBees is a port/adaptation of [Zygo/bees](https://github.com/Zygo/bees) (Best-Effort Extent-Same), re-targeted from btrfs on Linux to ReFS on Windows. It runs as a continuous background daemon that scans a ReFS volume for duplicate data blocks and eliminates them using ReFS block cloning, reclaiming disk space without affecting file contents or semantics.
+
+## How It Works
+
+1. **Initial crawl** — On first run, ReFSBees enumerates every file on the volume using `FSCTL_ENUM_USN_DATA`, which walks the file reference table (analogous to scanning the btrfs extent tree).
+
+2. **Incremental updates** — After the initial crawl, ReFSBees monitors the USN Change Journal (`FSCTL_QUERY_USN_JOURNAL` / `FSCTL_READ_USN_JOURNAL`) to discover only files that have been created or modified since the last scan position.
+
+3. **Block hashing** — Each file's data is read in cluster-aligned blocks (4 KB or 64 KB, matching the volume's ReFS cluster size) and hashed with **xxHash64**. Hash→(FileId, Offset) pairs are inserted into a fixed-size, memory-mapped hash table.
+
+4. **Duplicate detection** — When a newly hashed block matches an existing hash table entry, ReFSBees reads the candidate blocks from both files and performs a **byte-for-byte comparison** to confirm the match (since `FSCTL_DUPLICATE_EXTENTS_TO_FILE` does not verify content like btrfs `FILE_EXTENT_SAME`). Confirmed matches are extended forward and backward to find the longest contiguous run of duplicate data.
+
+5. **Deduplication** — Verified duplicate regions are deduplicated via `DeviceIoControl(hFile, FSCTL_DUPLICATE_EXTENTS_TO_FILE, ...)`, which remaps the logical clusters so both files share the same physical storage. ReFS then uses copy-on-write to maintain isolation if either file is later modified.
+
+6. **File resolution** — Because Windows/ReFS does not expose a `LOGICAL_INO`-style ioctl to resolve physical block addresses back to files, the hash table stores 128-bit file IDs (obtained via `GetFileInformationByHandleEx` with `FileIdInfo`). File handles are re-acquired on demand using `OpenFileById`.
+
+## Key Differences from Original bees
+
+| Aspect | bees (btrfs/Linux) | ReFSBees (ReFS/Windows) |
+|---|---|---|
+| Filesystem | btrfs | ReFS |
+| Hash algorithm | CRC64 | xxHash64 |
+| Scan mechanism | `TREE_SEARCH_V2` with `min_transid` | USN Change Journal |
+| Initial enumeration | btrfs extent tree walk | `FSCTL_ENUM_USN_DATA` |
+| Hash table value | Physical block address | `FILE_ID_128` + logical offset |
+| Reverse mapping | `LOGICAL_INO` ioctl | `OpenFileById` via stored file ID |
+| Dedupe ioctl | `FILE_EXTENT_SAME` (content-verified) | `FSCTL_DUPLICATE_EXTENTS_TO_FILE` (requires explicit verification) |
+| Block alignment | 4 KB (btrfs block size) | 4 KB or 64 KB (ReFS cluster size) |
+
+## Requirements
+
+- **OS**: Windows Server 2016+ or Windows 10/11 with ReFS support
+- **Filesystem**: ReFS-formatted volume (4 KB or 64 KB cluster size)
+- **Runtime**: .NET 11.0+
+- **Privileges**: Administrator / elevated process (required for USN journal access and block cloning)
+- **Integrity Streams**: All files involved in deduplication must have matching Integrity Streams settings
+
+## Building
+
+```powershell
+dotnet build
+```
+
+## Usage
+
+```powershell
+# Run with administrator privileges
+ReFSBees.exe --volume R: --hash-table-size 1GB
+```
+
+## Configuration
+
+| Option | Description | Default |
+|---|---|---|
+| `--volume` | ReFS volume drive letter or mount point | *(required)* |
+| `--hash-table-size` | Size of the in-memory hash table | `1GB` |
+| `--block-size` | Block size for hashing (must match cluster size) | Auto-detected |
+| `--workers` | Number of worker threads | CPU count |
+
+## Constraints & Limitations
+
+- **ReFS only** — Block cloning (`FSCTL_DUPLICATE_EXTENTS_TO_FILE`) is only available on ReFS.
+- **Cluster alignment** — Deduplicated regions must start and end on cluster boundaries.
+- **4 GB region limit** — A single block clone operation cannot exceed 4 GB.
+- **Same volume** — Source and destination files must reside on the same ReFS volume.
+- **Integrity Streams** — Both files must have the same Integrity Streams setting.
+- **Sparse files** — If the source file is sparse, the destination must also be sparse.
+- **No content verification by kernel** — Unlike btrfs `FILE_EXTENT_SAME`, the block clone ioctl does not verify data matches. ReFSBees must compare block contents in userspace before issuing the clone.
+
+## License
+
+TBD
+
+## Acknowledgments
+
+Based on the design and algorithms of [bees](https://github.com/Zygo/bees) by Zygo Blaxell, licensed under GPL-3.0.
