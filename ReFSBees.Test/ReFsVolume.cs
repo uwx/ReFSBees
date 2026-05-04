@@ -80,7 +80,8 @@ public sealed partial class ReFsVolume : IDisposable
         // 4. Initialize disk as GPT + create partition via WMI
         //    Safeguard: re-derive physical path from VHD handle and verify it matches
         VerifyDiskIsOurVhd(_vhdHandle, _physicalPath);
-        var disk = FindMsftDisk(_physicalPath);
+        var diskNumber = ExtractDiskNumber(_physicalPath);
+        var disk = FindMsftDisk(diskNumber);
         using (disk)
         {
             InitializeDiskGpt(disk);
@@ -96,7 +97,6 @@ public sealed partial class ReFsVolume : IDisposable
             throw new InvalidOperationException("SetVolumeMountPoint failed", Marshal.GetExceptionForHR(Marshal.GetLastPInvokeError()));
 
         // 7. Safeguard: verify the volume we're about to format is on our VHD
-        var diskNumber = ExtractDiskNumber(_physicalPath);
         if (!IsVolumeOnDisk(_volumeGuid, diskNumber))
             throw new InvalidOperationException($"SAFETY: Volume {_volumeGuid} is NOT on our VHD disk {_physicalPath}. Aborting format.");
 
@@ -161,18 +161,16 @@ public sealed partial class ReFsVolume : IDisposable
                 $"SAFETY: Physical path mismatch. Expected '{expectedPhysPath}' but VHD reports '{actualPhysPath}'. Aborting.");
     }
 
-    private static ManagementObject FindMsftDisk(string physicalPath)
+    private static ManagementObject FindMsftDisk(int diskNumber)
     {
         var scope = new ManagementScope(@"root\Microsoft\Windows\Storage");
         scope.Connect();
-
-        var escapedPath = physicalPath.Replace(@"\", @"\\");
 
         // WMI may take a moment to see the newly attached disk
         for (int attempt = 0; attempt < 30; attempt++)
         {
             using var searcher = new ManagementObjectSearcher(scope,
-                new ObjectQuery($"SELECT * FROM MSFT_Disk WHERE Path = '{escapedPath}'"));
+                new ObjectQuery($"SELECT * FROM MSFT_Disk WHERE Number = {diskNumber}"));
             using var results = searcher.Get();
 
             foreach (var o in results)
@@ -181,7 +179,7 @@ public sealed partial class ReFsVolume : IDisposable
             Thread.Sleep(500);
         }
 
-        throw new InvalidOperationException($"Could not find MSFT_Disk for {physicalPath} after 15 seconds");
+        throw new InvalidOperationException($"Could not find MSFT_Disk #{diskNumber} after 15 seconds");
     }
 
     private static void InitializeDiskGpt(ManagementObject disk)
