@@ -42,10 +42,12 @@ UnlockFileEx
 SetEndOfFile
 GetDiskFreeSpace
 CloseHandle
+CreateVirtualDisk
 OpenVirtualDisk
 AttachVirtualDisk
 DetachVirtualDisk
 GetVirtualDiskPhysicalPath
+CREATE_VIRTUAL_DISK_PARAMETERS
 FindFirstVolume
 FindNextVolume
 FindVolumeClose

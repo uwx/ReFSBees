@@ -45,12 +45,13 @@ TemporaryDependencyNodeTargetIdentifier=net11.0-windows
 /warnaserror+:NU1605,SYSLIB0011
 
 [sourceFiles]
-<NUGET>/microsoft.net.test.sdk/17.14.0/build/net8.0/Microsoft.NET.Test.Sdk.Program.cs
+<NUGET>/microsoft.net.test.sdk/18.5.1/build/net8.0/Microsoft.NET.Test.Sdk.Program.cs
 obj/Debug/net11.0-windows/
  .NETCoreApp,Version=v11.0.AssemblyAttributes.cs
  ReFSBees.Test.AssemblyInfo.cs
  ReFSBees.Test.GlobalUsings.g.cs
 OtherResourceType.cs
+Program.cs
 ReFsVolume.cs
 ResourceSubType.cs
 ResourceType.cs
@@ -229,14 +230,15 @@ Utility.cs
  System.Xml.XPath.XDocument.dll
  WindowsBase.dll
 <NUGET>/
- microsoft.applicationinsights/2.22.0/lib/netstandard2.0/Microsoft.ApplicationInsights.dll
- microsoft.codecoverage/17.14.0/lib/net8.0/Microsoft.VisualStudio.CodeCoverage.Shim.dll
- microsoft.testing.extensions.telemetry/1.5.3/lib/net9.0/Microsoft.Testing.Extensions.Telemetry.dll
- microsoft.testing.extensions.trxreport.abstractions/1.5.3/lib/net9.0/Microsoft.Testing.Extensions.TrxReport.Abstractions.dll
- microsoft.testing.extensions.vstestbridge/1.5.3/lib/net9.0/Microsoft.Testing.Extensions.VSTestBridge.dll
- microsoft.testing.platform.msbuild/1.5.3/lib/net9.0/Microsoft.Testing.Extensions.MSBuild.dll
- microsoft.testing.platform/1.5.3/lib/net9.0/Microsoft.Testing.Platform.dll
- microsoft.testplatform.testhost/17.14.0/lib/net8.0/
+ microsoft.applicationinsights/2.23.0/lib/netstandard2.0/Microsoft.ApplicationInsights.dll
+ microsoft.codecoverage/18.5.1/lib/net8.0/Microsoft.VisualStudio.CodeCoverage.Shim.dll
+ microsoft.extensions.dependencymodel/8.0.2/lib/net8.0/Microsoft.Extensions.DependencyModel.dll
+ microsoft.testing.extensions.telemetry/2.1.0/lib/net9.0/Microsoft.Testing.Extensions.Telemetry.dll
+ microsoft.testing.extensions.trxreport.abstractions/2.1.0/lib/net9.0/Microsoft.Testing.Extensions.TrxReport.Abstractions.dll
+ microsoft.testing.extensions.vstestbridge/2.1.0/lib/net9.0/Microsoft.Testing.Extensions.VSTestBridge.dll
+ microsoft.testing.platform.msbuild/2.1.0/lib/net9.0/Microsoft.Testing.Extensions.MSBuild.dll
+ microsoft.testing.platform/2.1.0/lib/net9.0/Microsoft.Testing.Platform.dll
+ microsoft.testplatform.testhost/18.5.1/lib/net8.0/
   Microsoft.TestPlatform.CommunicationUtilities.dll
   Microsoft.TestPlatform.CoreUtilities.dll
   Microsoft.TestPlatform.CrossPlatEngine.dll
@@ -246,9 +248,10 @@ Utility.cs
   Microsoft.VisualStudio.TestPlatform.ObjectModel.dll
   testhost.dll
  newtonsoft.json/13.0.3/lib/net6.0/Newtonsoft.Json.dll
- nunit/4.3.2/lib/net8.0/
+ nunit/4.6.0/lib/net8.0/
   nunit.framework.dll
   nunit.framework.legacy.dll
+ nunitlite/4.6.0/lib/net8.0/nunitlite.dll
  system.codedom/11.0.0-preview.3.26207.106/lib/net11.0/System.CodeDom.dll
  system.io.hashing/11.0.0-preview.3.26207.106/lib/net11.0/System.IO.Hashing.dll
  system.management/11.0.0-preview.3.26207.106/lib/net11.0/System.Management.dll
@@ -264,7 +267,7 @@ Utility.cs
 <DOTNET>/sdk/11.0.100-preview.3.26207.106/Sdks/Microsoft.NET.Sdk/analyzers/
  Microsoft.CodeAnalysis.CSharp.NetAnalyzers.dll
  Microsoft.CodeAnalysis.NetAnalyzers.dll
-<NUGET>/nunit.analyzers/4.7.0/analyzers/dotnet/cs/
+<NUGET>/nunit.analyzers/4.13.0/analyzers/dotnet/cs/
  nunit.analyzers.codefixes.dll
  nunit.analyzers.dll
 

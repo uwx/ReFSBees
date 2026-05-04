@@ -1,4 +1,3 @@
-using System.Management;
 using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
 using Windows.Win32.Foundation;
@@ -18,6 +17,7 @@ public sealed partial class ReFsVolume : IDisposable
 {
     private SafeFileHandle? _vhdHandle;
     private string? _vhdxPath;
+    private string? _physicalPath;
     private string? _driveLetter;
     private string? _volumeGuid;
     private bool _disposed;
@@ -116,47 +116,67 @@ public sealed partial class ReFsVolume : IDisposable
             throw new InvalidOperationException($"AttachVirtualDisk failed: {err}");
 
         // 3. Get physical path (\\.\PhysicalDriveN)
-        var physPath = GetPhysicalPath(_vhdHandle);
+        _physicalPath = GetPhysicalPath(_vhdHandle);
 
         // 4. Initialize disk as GPT + create partition via IOCTLs
-        InitializeDiskGpt(physPath);
-        CreatePrimaryPartition(physPath);
+        //    Safeguard: re-derive physical path from VHD handle and verify it matches
+        VerifyDiskIsOurVhd(_vhdHandle, _physicalPath);
+        InitializeDiskGpt(_physicalPath);
+        CreatePrimaryPartition(_physicalPath);
 
         // 5. Wait for volume to appear, then find its GUID path
-        _volumeGuid = WaitForVolume(physPath);
+        _volumeGuid = WaitForVolume(_physicalPath);
 
         // 6. Assign a temporary drive letter
         _driveLetter = FindFreeDriveLetter();
         if (!SetVolumeMountPoint($@"{_driveLetter}\", _volumeGuid))
             throw new InvalidOperationException("SetVolumeMountPoint failed", Marshal.GetExceptionForHR(Marshal.GetLastPInvokeError()));
 
-        // 7. Format as ReFS using FormatEx
+        // 7. Safeguard: verify the volume we're about to format is on our VHD
+        var diskNumber = ExtractDiskNumber(_physicalPath);
+        if (!IsVolumeOnDisk(_volumeGuid, diskNumber))
+            throw new InvalidOperationException($"SAFETY: Volume {_volumeGuid} is NOT on our VHD disk {_physicalPath}. Aborting format.");
+
+        // 8. Format as ReFS using FormatEx
         FormatAsReFs($@"{_driveLetter}:\", clusterSize);
     }
 
-    private static void CreateDynamicVhd(string path, ulong maxInternalSize)
+    private static unsafe void CreateDynamicVhd(string path, ulong maxInternalSize)
     {
-        var scope = new ManagementScope(@"root\virtualization", null);
-        using var imageService = Utility.GetServiceObject(scope, "Msvm_ImageManagementService")
-            ?? throw new InvalidOperationException("Could not find Msvm_ImageManagementService");
-
-        var inParams = imageService.GetMethodParameters("CreateDynamicVirtualHardDisk");
-        inParams["Path"] = path;
-        inParams["MaxInternalSize"] = maxInternalSize;
-        var outParams = imageService.InvokeMethod("CreateDynamicVirtualHardDisk", inParams, null);
-
-        if ((uint)outParams["ReturnValue"] == ReturnCode.Started)
+        var storageType = new VIRTUAL_STORAGE_TYPE
         {
-            if (!Utility.JobCompleted(outParams, scope))
-                throw new InvalidOperationException($"Failed to create VHDX at {path}");
-        }
-        else if ((uint)outParams["ReturnValue"] != ReturnCode.Completed)
-        {
-            throw new InvalidOperationException($"CreateDynamicVirtualHardDisk failed: {outParams["ReturnValue"]}");
-        }
+            DeviceId = VIRTUAL_STORAGE_TYPE_DEVICE_VHDX,
+            VendorId = VIRTUAL_STORAGE_TYPE_VENDOR_MICROSOFT,
+        };
 
-        inParams.Dispose();
-        outParams.Dispose();
+        var parameters = new CREATE_VIRTUAL_DISK_PARAMETERS
+        {
+            Version = CREATE_VIRTUAL_DISK_VERSION.CREATE_VIRTUAL_DISK_VERSION_2,
+            Anonymous = new CREATE_VIRTUAL_DISK_PARAMETERS._Anonymous_e__Union
+            {
+                Version2 = new CREATE_VIRTUAL_DISK_PARAMETERS._Anonymous_e__Union._Version2_e__Struct
+                {
+                    MaximumSize = maxInternalSize,
+                }
+            }
+        };
+
+        SafeFileHandle handle;
+        var err = CreateVirtualDisk(
+            storageType,
+            path,
+            VIRTUAL_DISK_ACCESS_MASK.VIRTUAL_DISK_ACCESS_NONE,
+            default,
+            CREATE_VIRTUAL_DISK_FLAG.CREATE_VIRTUAL_DISK_FLAG_NONE,
+            0,
+            parameters,
+            null,
+            out handle);
+
+        if (err != WIN32_ERROR.ERROR_SUCCESS)
+            throw new InvalidOperationException($"CreateVirtualDisk failed for {path}: {err}");
+
+        handle.Dispose();
     }
 
     private static string GetPhysicalPath(SafeFileHandle handle)
@@ -184,8 +204,68 @@ public sealed partial class ReFsVolume : IDisposable
         return handle;
     }
 
+    /// <summary>
+    /// Verify that the given physical path actually belongs to our VHD handle.
+    /// Prevents accidental operations on real disks if something goes wrong.
+    /// </summary>
+    private static void VerifyDiskIsOurVhd(SafeFileHandle vhdHandle, string expectedPhysPath)
+    {
+        var actualPhysPath = GetPhysicalPath(vhdHandle);
+        if (!string.Equals(actualPhysPath, expectedPhysPath, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException(
+                $"SAFETY: Physical path mismatch. Expected '{expectedPhysPath}' but VHD reports '{actualPhysPath}'. Aborting.");
+    }
+
+    /// <summary>
+    /// Verify that a disk has no existing volumes with data on it.
+    /// Prevents accidentally wiping a disk that has partitions in use.
+    /// </summary>
+    private static void VerifyDiskHasNoExistingVolumes(string physPath)
+    {
+        var diskNumber = ExtractDiskNumber(physPath);
+
+        Span<char> volBuf = stackalloc char[260];
+        var findHandle = FindFirstVolume(volBuf);
+        if (findHandle.IsInvalid) return; // no volumes at all — safe
+
+        try
+        {
+            do
+            {
+                var nullIdx = volBuf.IndexOf('\0');
+                var volumeGuid = nullIdx >= 0 ? new string(volBuf[..nullIdx]) : new string(volBuf);
+                if (IsVolumeOnDisk(volumeGuid, diskNumber))
+                {
+                    // Check if this volume has a mount point (drive letter) — that means it's in active use
+                    var mountRoot = $@"{volumeGuid}";
+                    if (Directory.Exists(mountRoot))
+                    {
+                        try
+                        {
+                            var entries = Directory.GetFileSystemEntries(mountRoot);
+                            if (entries.Length > 0)
+                                throw new InvalidOperationException(
+                                    $"SAFETY: Disk {physPath} has an existing volume {volumeGuid} with {entries.Length} files/dirs. Aborting.");
+                        }
+                        catch (IOException)
+                        {
+                            // Volume exists but can't be read — likely unformatted, which is fine
+                        }
+                    }
+                }
+            } while (FindNextVolume((HANDLE)findHandle.DangerousGetHandle(), volBuf));
+        }
+        finally
+        {
+            findHandle.Dispose();
+        }
+    }
+
     private static unsafe void InitializeDiskGpt(string physPath)
     {
+        // Safeguard: verify no existing volumes with data
+        VerifyDiskHasNoExistingVolumes(physPath);
+
         using var disk = OpenDisk(physPath);
         var h = (HANDLE)disk.DangerousGetHandle();
 
