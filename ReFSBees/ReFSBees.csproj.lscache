@@ -243,6 +243,9 @@ VolumeHandle.cs
 <DOTNET>/sdk/11.0.100-preview.3.26207.106/Sdks/Microsoft.NET.Sdk/analyzers/
  Microsoft.CodeAnalysis.CSharp.NetAnalyzers.dll
  Microsoft.CodeAnalysis.NetAnalyzers.dll
+<NUGET>/microsoft.net.illink.tasks/11.0.0-preview.3.26207.106/analyzers/dotnet/cs/
+ ILLink.CodeFixProvider.dll
+ ILLink.RoslynAnalyzer.dll
 <NUGET>/microsoft.windows.cswin32/0.3.275/analyzers/cs/
  MessagePack.Annotations.dll
  MessagePack.dll

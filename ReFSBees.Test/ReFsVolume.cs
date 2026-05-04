@@ -77,11 +77,15 @@ public sealed partial class ReFsVolume : IDisposable
         // 3. Get physical path (\\.\PhysicalDriveN)
         _physicalPath = GetPhysicalPath(_vhdHandle);
 
-        // 4. Initialize disk as GPT + create partition via IOCTLs
+        // 4. Initialize disk as GPT + create partition via WMI
         //    Safeguard: re-derive physical path from VHD handle and verify it matches
         VerifyDiskIsOurVhd(_vhdHandle, _physicalPath);
-        InitializeDiskGpt(_physicalPath);
-        CreatePrimaryPartition(_physicalPath);
+        var disk = FindMsftDisk(_physicalPath);
+        using (disk)
+        {
+            InitializeDiskGpt(disk);
+            CreatePrimaryPartition(disk);
+        }
 
         // 5. Wait for volume to appear, then find its GUID path
         _volumeGuid = WaitForVolume(_physicalPath);
@@ -149,24 +153,6 @@ public sealed partial class ReFsVolume : IDisposable
         return len >= 0 ? new string(buffer[..len]) : new string(buffer);
     }
 
-    private static SafeFileHandle OpenDisk(string physPath)
-    {
-        var handle = CreateFile(
-            physPath,
-            (uint)(GENERIC_ACCESS_RIGHTS.GENERIC_READ | GENERIC_ACCESS_RIGHTS.GENERIC_WRITE),
-            FILE_SHARE_MODE.FILE_SHARE_READ | FILE_SHARE_MODE.FILE_SHARE_WRITE,
-            null,
-            FILE_CREATION_DISPOSITION.OPEN_EXISTING,
-            FILE_FLAGS_AND_ATTRIBUTES.FILE_ATTRIBUTE_NORMAL);
-        if (handle.IsInvalid)
-            throw new InvalidOperationException($"Failed to open disk {physPath}: {Marshal.GetLastPInvokeError()}");
-        return handle;
-    }
-
-    /// <summary>
-    /// Verify that the given physical path actually belongs to our VHD handle.
-    /// Prevents accidental operations on real disks if something goes wrong.
-    /// </summary>
     private static void VerifyDiskIsOurVhd(SafeFileHandle vhdHandle, string expectedPhysPath)
     {
         var actualPhysPath = GetPhysicalPath(vhdHandle);
@@ -175,152 +161,51 @@ public sealed partial class ReFsVolume : IDisposable
                 $"SAFETY: Physical path mismatch. Expected '{expectedPhysPath}' but VHD reports '{actualPhysPath}'. Aborting.");
     }
 
-    /// <summary>
-    /// Verify that a disk has no existing volumes with data on it.
-    /// Prevents accidentally wiping a disk that has partitions in use.
-    /// </summary>
-    private static void VerifyDiskHasNoExistingVolumes(string physPath)
+    private static ManagementObject FindMsftDisk(string physicalPath)
     {
-        var diskNumber = ExtractDiskNumber(physPath);
+        var scope = new ManagementScope(@"root\Microsoft\Windows\Storage");
+        scope.Connect();
 
-        Span<char> volBuf = stackalloc char[260];
-        var findHandle = FindFirstVolume(volBuf);
-        if (findHandle.IsInvalid) return; // no volumes at all — safe
+        var escapedPath = physicalPath.Replace(@"\", @"\\");
 
-        try
+        // WMI may take a moment to see the newly attached disk
+        for (int attempt = 0; attempt < 30; attempt++)
         {
-            do
-            {
-                var nullIdx = volBuf.IndexOf('\0');
-                var volumeGuid = nullIdx >= 0 ? new string(volBuf[..nullIdx]) : new string(volBuf);
-                if (IsVolumeOnDisk(volumeGuid, diskNumber))
-                {
-                    // Check if this volume has a mount point (drive letter) — that means it's in active use
-                    var mountRoot = $@"{volumeGuid}";
-                    if (Directory.Exists(mountRoot))
-                    {
-                        try
-                        {
-                            var entries = Directory.GetFileSystemEntries(mountRoot);
-                            if (entries.Length > 0)
-                                throw new InvalidOperationException(
-                                    $"SAFETY: Disk {physPath} has an existing volume {volumeGuid} with {entries.Length} files/dirs. Aborting.");
-                        }
-                        catch (IOException)
-                        {
-                            // Volume exists but can't be read — likely unformatted, which is fine
-                        }
-                    }
-                }
-            } while (FindNextVolume((HANDLE)findHandle.DangerousGetHandle(), volBuf));
+            using var searcher = new ManagementObjectSearcher(scope,
+                new ObjectQuery($"SELECT * FROM MSFT_Disk WHERE Path = '{escapedPath}'"));
+            using var results = searcher.Get();
+
+            foreach (var o in results)
+                return (ManagementObject)o;
+
+            Thread.Sleep(500);
         }
-        finally
-        {
-            findHandle.Dispose();
-        }
+
+        throw new InvalidOperationException($"Could not find MSFT_Disk for {physicalPath} after 15 seconds");
     }
 
-    private static unsafe void InitializeDiskGpt(string physPath)
+    private static void InitializeDiskGpt(ManagementObject disk)
     {
-        // Safeguard: verify no existing volumes with data
-        VerifyDiskHasNoExistingVolumes(physPath);
+        var inParams = disk.GetMethodParameters("Initialize");
+        inParams["PartitionStyle"] = (ushort)2; // GPT
 
-        using var disk = OpenDisk(physPath);
-        var h = (HANDLE)disk.DangerousGetHandle();
-
-        // 1. Delete any existing drive layout
-        uint bytesReturned;
-        DeviceIoControl(h, IOCTL_DISK_DELETE_DRIVE_LAYOUT,
-            null, 0, null, 0, &bytesReturned, null);
-        // Ignore failure — disk may not have a layout yet
-
-        // 2. Initialize as GPT
-        var createDisk = new CREATE_DISK
-        {
-            PartitionStyle = PARTITION_STYLE.PARTITION_STYLE_GPT,
-            Anonymous = new CREATE_DISK._Anonymous_e__Union
-            {
-                Gpt = new CREATE_DISK_GPT
-                {
-                    DiskId = Guid.NewGuid(),
-                    MaxPartitionCount = 128,
-                }
-            }
-        };
-
-        if (!DeviceIoControl(h, IOCTL_DISK_CREATE_DISK,
-            &createDisk, (uint)sizeof(CREATE_DISK),
-            null, 0, &bytesReturned, null))
-            throw new InvalidOperationException($"IOCTL_DISK_CREATE_DISK failed: {Marshal.GetLastPInvokeError()}");
-
-        // 3. Tell the driver to re-read the partition table
-        if (!DeviceIoControl(h, IOCTL_DISK_UPDATE_PROPERTIES,
-            null, 0, null, 0, &bytesReturned, null))
-            throw new InvalidOperationException($"IOCTL_DISK_UPDATE_PROPERTIES failed: {Marshal.GetLastPInvokeError()}");
+        var outParams = disk.InvokeMethod("Initialize", inParams, null);
+        var returnValue = (uint)outParams["ReturnValue"];
+        if (returnValue != 0)
+            throw new InvalidOperationException($"MSFT_Disk.Initialize failed with return value {returnValue}");
     }
 
-    private static unsafe void CreatePrimaryPartition(string physPath)
+    private static void CreatePrimaryPartition(ManagementObject disk)
     {
-        using var disk = OpenDisk(physPath);
-        var h = (HANDLE)disk.DangerousGetHandle();
+        var inParams = disk.GetMethodParameters("CreatePartition");
+        inParams["UseMaximumSize"] = true;
+        inParams["GptType"] = "{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}"; // PARTITION_BASIC_DATA_GUID
+        inParams["AssignDriveLetter"] = false; // we assign ourself
 
-        // Read current layout to determine usable space
-        var bufSize = DRIVE_LAYOUT_INFORMATION_EX.SizeOf(128);
-        var buf = new byte[bufSize];
-
-        fixed (byte* pBuf = buf)
-        {
-            uint bytesReturned;
-            if (!DeviceIoControl(h, IOCTL_DISK_GET_DRIVE_LAYOUT_EX,
-                    null, 0,
-                    pBuf, (uint)bufSize,
-                    &bytesReturned, null))
-                throw new InvalidOperationException($"IOCTL_DISK_GET_DRIVE_LAYOUT_EX failed: {Marshal.GetLastPInvokeError()}");
-
-            // Parse GPT info from the current layout
-            // Gpt union at offset 8: DiskId(16) + StartingUsableOffset(8) + UsableLength(8) + MaxPartitionCount(4)
-            var diskId = *(Guid*)(pBuf + 8);
-            var startingUsableOffset = *(long*)(pBuf + 24);
-            var usableLength = *(long*)(pBuf + 32);
-        
-            // Build a new layout with one primary partition
-            var newBufSize = DRIVE_LAYOUT_INFORMATION_EX.SizeOf(1);
-            var newBuf = new byte[newBufSize];
-            fixed (byte* pNew = newBuf)
-            {
-                var pNewLayout = (DRIVE_LAYOUT_INFORMATION_EX*)pNew;
-                
-                // Header
-                pNewLayout->PartitionStyle = (uint)PARTITION_STYLE.PARTITION_STYLE_GPT;
-                pNewLayout->Anonymous.Gpt.DiskId = diskId;
-                pNewLayout->Anonymous.Gpt.StartingUsableOffset = startingUsableOffset;
-                pNewLayout->Anonymous.Gpt.UsableLength = usableLength;
-                pNewLayout->Anonymous.Gpt.MaxPartitionCount = 128;
-                pNewLayout->PartitionCount = 1;
-
-                var entries = pNewLayout->PartitionEntry.AsSpan(1);
-                ref var entry = ref entries[0];
-
-                // First partition entry at offset 56
-                entry.PartitionStyle = PARTITION_STYLE.PARTITION_STYLE_GPT;
-                entry.StartingOffset = startingUsableOffset;
-                entry.PartitionLength = usableLength;
-                entry.PartitionNumber = 0; // auto-assign
-                entry.Anonymous.Gpt.PartitionType = new Guid("ebd0a0a2-b9e5-4433-87c0-68b6b72699c7"); // PartitionType = BASIC_DATA
-                entry.Anonymous.Gpt.PartitionId = Guid.NewGuid();
-
-                if (!DeviceIoControl(h, IOCTL_DISK_SET_DRIVE_LAYOUT_EX,
-                    pNew, (uint)newBufSize,
-                    null, 0,
-                    &bytesReturned, null))
-                    throw new InvalidOperationException($"IOCTL_DISK_SET_DRIVE_LAYOUT_EX failed: {Marshal.GetLastPInvokeError()}");
-            }
-        }
-
-        // Update the driver's view
-        uint br;
-        DeviceIoControl(h, IOCTL_DISK_UPDATE_PROPERTIES,
-            null, 0, null, 0, &br, null);
+        var outParams = disk.InvokeMethod("CreatePartition", inParams, null);
+        var returnValue = (uint)outParams["ReturnValue"];
+        if (returnValue != 0)
+            throw new InvalidOperationException($"MSFT_Disk.CreatePartition failed with return value {returnValue}");
     }
 
     private static string WaitForVolume(string physPath)
