@@ -1,3 +1,4 @@
+using System.Management;
 using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
 using Windows.Win32.Foundation;
@@ -26,48 +27,6 @@ public sealed partial class ReFsVolume : IDisposable
     public string VolumePath => $@"\\.\{_driveLetter}";
     public string RootPath => $@"{_driveLetter}\";
 
-    /// <summary>
-    /// FormatEx callback delegate from fmifs.dll.
-    /// </summary>
-    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-    private delegate bool FormatExCallback(
-        FormatCommand command,
-        uint subAction,
-        nint pData);
-
-    private enum FormatCommand
-    {
-        Progress = 0,
-        DoneWithStructure = 1,
-        Unknown2 = 2,
-        Unknown3 = 3,
-        Unknown4 = 4,
-        Unknown5 = 5,
-        InsufficientRights = 6,
-        Unknown7 = 7,
-        Unknown8 = 8,
-        Unknown9 = 9,
-        Unknown10 = 10,
-        Done = 11,
-        Unknown12 = 12,
-        StructureProgress = 13,
-    }
-
-    [LibraryImport("fmifs.dll", StringMarshalling = StringMarshalling.Utf16)]
-    private static partial void FormatEx(
-        string driveLetter,
-        MEDIA_TYPE mediaType,
-        string fileSystem,
-        string label,
-        [MarshalAs(UnmanagedType.Bool)] bool quickFormat,
-        uint clusterSize,
-        FormatExCallback callback);
-
-    // MEDIA_TYPE enum — we only need FixedMedia
-    private enum MEDIA_TYPE
-    {
-        FixedMedia = 12,
-    }
 
     public static ReFsVolume Create(ulong sizeBytes = 512UL * 1024 * 1024, uint clusterSize = 4096)
     {
@@ -137,8 +96,8 @@ public sealed partial class ReFsVolume : IDisposable
         if (!IsVolumeOnDisk(_volumeGuid, diskNumber))
             throw new InvalidOperationException($"SAFETY: Volume {_volumeGuid} is NOT on our VHD disk {_physicalPath}. Aborting format.");
 
-        // 8. Format as ReFS using FormatEx
-        FormatAsReFs($@"{_driveLetter}:\", clusterSize);
+        // 8. Format as ReFS using WMI MSFT_Volume
+        FormatAsReFs(_volumeGuid, clusterSize);
     }
 
     private static unsafe void CreateDynamicVhd(string path, ulong maxInternalSize)
@@ -449,26 +408,43 @@ public sealed partial class ReFsVolume : IDisposable
         throw new InvalidOperationException("No free drive letters available");
     }
 
-    private static void FormatAsReFs(string rootPath, uint clusterSize)
+    private static void FormatAsReFs(string volumeGuid, uint clusterSize)
     {
-        uint formatError = 0;
+        // volumeGuid is like \\?\Volume{guid}\
+        // Query MSFT_Volume by matching Path property
+        var scope = new ManagementScope(@"root\Microsoft\Windows\Storage");
+        scope.Connect();
 
-        FormatEx(
-            rootPath,
-            MEDIA_TYPE.FixedMedia,
-            "ReFS",
-            "ReFSBeesTest",
-            true, // quick format
-            clusterSize,
-            (command, subAction, pData) =>
-            {
-                if (command == FormatCommand.Done && subAction != 0)
-                    formatError = subAction;
-                return true;
-            });
+        var escapedPath = volumeGuid.Replace(@"\", @"\\");
+        using var searcher = new ManagementObjectSearcher(scope,
+            new ObjectQuery($"SELECT * FROM MSFT_Volume WHERE Path = '{escapedPath}'"));
 
-        if (formatError != 0)
-            throw new InvalidOperationException($"FormatEx failed to format {rootPath} as ReFS", Marshal.GetExceptionForHR((int)formatError));
+        using var results = searcher.Get();
+        ManagementObject? volume = null;
+        foreach (ManagementObject vol in results)
+        {
+            volume = vol;
+            break;
+        }
+
+        if (volume == null)
+            throw new InvalidOperationException($"Could not find MSFT_Volume for {volumeGuid}");
+
+        using (volume)
+        {
+            var inParams = volume.GetMethodParameters("Format");
+            inParams["FileSystem"] = "ReFS";
+            inParams["FileSystemLabel"] = "ReFSBeesTest";
+            inParams["AllocationUnitSize"] = clusterSize;
+            inParams["Full"] = false; // quick format
+            inParams["Force"] = true;
+            inParams["SetIntegrityStreams"] = false;
+
+            var outParams = volume.InvokeMethod("Format", inParams, null);
+            var returnValue = (uint)outParams["ReturnValue"];
+            if (returnValue != 0)
+                throw new InvalidOperationException($"MSFT_Volume.Format failed for {volumeGuid} with return value {returnValue}");
+        }
     }
 
     public void Dispose()
