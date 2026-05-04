@@ -13,30 +13,20 @@ primary
 lastDtbSucceeded
 
 [properties]
-AssemblyName=ReFSBees.Test
-CommandLineArgsForDesignTimeEvaluation=-langversion:latest -define:TRACE
-CompilerGeneratedFilesOutputPath=
-MaxSupportedLangVersion=14.0
-ProjectAssetsFile=<PATH>obj/project.assets.json
-RootNamespace=ReFSBees.Test
-RunAnalyzers=
-RunAnalyzersDuringLiveAnalysis=
-SolutionPath=<PATH>../ReFSBees.sln
-TargetFrameworkIdentifier=.NETCoreApp
-TargetPath=<PATH>bin/Debug/net11.0/ReFSBees.Test.dll
-TargetRefPath=<PATH>obj/Debug/net11.0/ref/ReFSBees.Test.dll
-TemporaryDependencyNodeTargetIdentifier=net11.0
+TargetPath=<PATH>bin/Debug/net11.0-windows/ReFSBees.Test.dll
+TargetRefPath=<PATH>obj/Debug/net11.0-windows/ref/ReFSBees.Test.dll
+TemporaryDependencyNodeTargetIdentifier=net11.0-windows
 
 [commandLineArguments]
 /noconfig
-/unsafe-
+/unsafe+
 /checked-
 /nowarn:1701,1702,1701,1702,8002
 /fullpaths
 /nostdlib+
 /errorreport:prompt
 /warn:11
-/define:TRACE;DEBUG;NET;NET11_0;NETCOREAPP;NET5_0_OR_GREATER;NET6_0_OR_GREATER;NET7_0_OR_GREATER;NET8_0_OR_GREATER;NET9_0_OR_GREATER;NET10_0_OR_GREATER;NET11_0_OR_GREATER;NETCOREAPP1_0_OR_GREATER;NETCOREAPP1_1_OR_GREATER;NETCOREAPP2_0_OR_GREATER;NETCOREAPP2_1_OR_GREATER;NETCOREAPP2_2_OR_GREATER;NETCOREAPP3_0_OR_GREATER;NETCOREAPP3_1_OR_GREATER
+/define:TRACE;DEBUG;NET;NET11_0;NETCOREAPP;WINDOWS;WINDOWS7_0;NET5_0_OR_GREATER;NET6_0_OR_GREATER;NET7_0_OR_GREATER;NET8_0_OR_GREATER;NET9_0_OR_GREATER;NET10_0_OR_GREATER;NET11_0_OR_GREATER;NETCOREAPP1_0_OR_GREATER;NETCOREAPP1_1_OR_GREATER;NETCOREAPP2_0_OR_GREATER;NETCOREAPP2_1_OR_GREATER;NETCOREAPP2_2_OR_GREATER;NETCOREAPP3_0_OR_GREATER;NETCOREAPP3_1_OR_GREATER;WINDOWS7_0_OR_GREATER
 /highentropyva+
 /nullable:enable
 /features:"InterceptorsNamespaces=;Microsoft.Extensions.Validation.Generated"
@@ -44,24 +34,31 @@ TemporaryDependencyNodeTargetIdentifier=net11.0
 /debug:portable
 /filealign:512
 /optimize-
-/out:obj\Debug\net11.0\ReFSBees.Test.dll
-/refout:obj\Debug\net11.0\refint\ReFSBees.Test.dll
+/out:obj\Debug\net11.0-windows\ReFSBees.Test.dll
+/refout:obj\Debug\net11.0-windows\refint\ReFSBees.Test.dll
 /target:exe
 /warnaserror-
 /utf8output
+/win32manifest:app.manifest
 /deterministic+
 /langversion:latest
 /warnaserror+:NU1605,SYSLIB0011
 
 [sourceFiles]
 <NUGET>/microsoft.net.test.sdk/17.14.0/build/net8.0/Microsoft.NET.Test.Sdk.Program.cs
-obj/Debug/net11.0/
+obj/Debug/net11.0-windows/
  .NETCoreApp,Version=v11.0.AssemblyAttributes.cs
  ReFSBees.Test.AssemblyInfo.cs
  ReFSBees.Test.GlobalUsings.g.cs
-UnitTest1.cs
+OtherResourceType.cs
+ResourceSubType.cs
+ResourceType.cs
+ReturnCode.cs
+Tests.cs
+Utility.cs
 
 [metadataReferences]
+../ReFSBees/obj/Debug/net11.0-windows/ref/ReFSBees.dll
 <DOTNET>/packs/Microsoft.NETCore.App.Ref/11.0.0-preview.3.26207.106/ref/net11.0/
  Microsoft.CSharp.dll
  Microsoft.VisualBasic.Core.dll
@@ -251,6 +248,9 @@ UnitTest1.cs
  nunit/4.3.2/lib/net8.0/
   nunit.framework.dll
   nunit.framework.legacy.dll
+ system.codedom/11.0.0-preview.3.26207.106/lib/net11.0/System.CodeDom.dll
+ system.io.hashing/11.0.0-preview.3.26207.106/lib/net11.0/System.IO.Hashing.dll
+ system.management/11.0.0-preview.3.26207.106/lib/net11.0/System.Management.dll
 
 [analyzerReferences]
 <DOTNET>/packs/Microsoft.NETCore.App.Ref/11.0.0-preview.3.26207.106/analyzers/dotnet/cs/
@@ -271,4 +271,4 @@ UnitTest1.cs
 <DOTNET>/sdk/11.0.100-preview.3.26207.106/Sdks/Microsoft.NET.Sdk/
  analyzers/build/config/analysislevel_11_default.globalconfig
  codestyle/cs/build/config/analysislevelstyle_default.globalconfig
-obj/Debug/net11.0/ReFSBees.Test.GeneratedMSBuildEditorConfig.editorconfig
+obj/Debug/net11.0-windows/ReFSBees.Test.GeneratedMSBuildEditorConfig.editorconfig

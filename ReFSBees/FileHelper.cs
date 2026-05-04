@@ -75,29 +75,7 @@ public static class FileHelper
         new(static () => new FILE_ALLOCATED_RANGE_BUFFER[MaxRanges]);
     public static IEnumerable<(long Offset, long Length)> QueryAllocatedRanges(SafeFileHandle handle, long offset, long length)
     {
-        var inputRange = new FILE_ALLOCATED_RANGE_BUFFER
-        {
-            FileOffset = offset,
-            Length = length
-        };
-
-        var outBuf = QueryAllocatedRangesOutBuf.Value!;
-
-        BOOL success;
-        uint bytesReturned;
-        unsafe
-        {
-            fixed (FILE_ALLOCATED_RANGE_BUFFER* pOut = outBuf)
-            {
-                success = DeviceIoControl(
-                    (HANDLE)handle.DangerousGetHandle(),
-                    FSCTL_QUERY_ALLOCATED_RANGES,
-                    &inputRange, (uint)sizeof(FILE_ALLOCATED_RANGE_BUFFER), // in
-                    pOut, (uint)(MaxRanges * sizeof(FILE_ALLOCATED_RANGE_BUFFER)), // out
-                    &bytesReturned,
-                    null);
-            }
-        }
+        var outBuf = QueryImpl(handle, offset, length, out var success, out var bytesReturned);
 
         if (!success)
         {
@@ -110,6 +88,34 @@ public static class FileHelper
         for (var i = 0; i < count; i++)
         {
             yield return (outBuf[i].FileOffset, outBuf[i].Length);
+        }
+
+        yield break;
+
+        // The unsafe pointer logic can't live inside the iterator
+        static unsafe FILE_ALLOCATED_RANGE_BUFFER[] QueryImpl(SafeFileHandle handle, long offset, long length, out BOOL success, out uint bytesReturned)
+        {
+            var inputRange = new FILE_ALLOCATED_RANGE_BUFFER
+            {
+                FileOffset = offset,
+                Length = length
+            };
+
+            var fileAllocatedRangeBuffers = QueryAllocatedRangesOutBuf.Value!;
+
+            fixed (FILE_ALLOCATED_RANGE_BUFFER* pOut = fileAllocatedRangeBuffers)
+            fixed (uint* pBytesReturned = &bytesReturned)
+            {
+                success = DeviceIoControl(
+                    (HANDLE)handle.DangerousGetHandle(),
+                    FSCTL_QUERY_ALLOCATED_RANGES,
+                    &inputRange, (uint)sizeof(FILE_ALLOCATED_RANGE_BUFFER), // in
+                    pOut, (uint)(MaxRanges * sizeof(FILE_ALLOCATED_RANGE_BUFFER)), // out
+                    pBytesReturned,
+                    null);
+            }
+
+            return fileAllocatedRangeBuffers;
         }
     }
 
