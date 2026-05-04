@@ -51,6 +51,7 @@ obj/Debug/net11.0-windows/
  ReFSBees.Test.AssemblyInfo.cs
  ReFSBees.Test.GlobalUsings.g.cs
 OtherResourceType.cs
+ReFsVolume.cs
 ResourceSubType.cs
 ResourceType.cs
 ReturnCode.cs
