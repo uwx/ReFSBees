@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
@@ -10,193 +11,219 @@ namespace ReFSBees;
 
 public static class FileHelper
 {
-    private const FILE_SHARE_MODE AllShare =
-        FILE_SHARE_MODE.FILE_SHARE_READ | FILE_SHARE_MODE.FILE_SHARE_WRITE | FILE_SHARE_MODE.FILE_SHARE_DELETE;
+    [ThreadStatic]
+    private static ManualResetEvent? _ioctlCompleted;
 
-    private const int ERROR_MORE_DATA = 234;
+    /// <summary>
+    /// An event for OVERLAPPED.hEvent. The low bit keeps the completion away from the I/O completion port that
+    /// RandomAccess binds overlapped handles to, which would not know what to do with it.
+    /// </summary>
+    internal static nint EventForOverlapped(ManualResetEvent completed)
+        => completed.SafeWaitHandle.DangerousGetHandle() | 1;
 
+    /// <summary>DeviceIoControl that waits for completion, for both synchronous and overlapped handles.</summary>
+    private static unsafe WIN32_ERROR Control(
+        SafeFileHandle handle, uint code, void* input, int inputSize, void* output, int outputSize, out uint bytesReturned)
+    {
+        var overlapped = new NativeOverlapped { EventHandle = EventForOverlapped(_ioctlCompleted ??= new(false)) };
+        bytesReturned = 0;
+
+        if (!DeviceIoControl(
+                (HANDLE)handle.DangerousGetHandle(), code, input, (uint)inputSize, output, (uint)outputSize,
+                null, &overlapped))
+        {
+            var error = (WIN32_ERROR)Marshal.GetLastPInvokeError();
+            if (error is not (WIN32_ERROR.ERROR_IO_PENDING or WIN32_ERROR.ERROR_MORE_DATA))
+                return error;
+        }
+
+        uint transferred;
+        var success = GetOverlappedResult((HANDLE)handle.DangerousGetHandle(), &overlapped, &transferred, true);
+        bytesReturned = transferred;
+        return success ? WIN32_ERROR.ERROR_SUCCESS : (WIN32_ERROR)Marshal.GetLastPInvokeError();
+    }
+
+    private static unsafe void ControlOrThrow(
+        SafeFileHandle handle, uint code, void* input, int inputSize, void* output = null, int outputSize = 0)
+    {
+        var error = Control(handle, code, input, inputSize, output, outputSize, out _);
+        if (error != WIN32_ERROR.ERROR_SUCCESS)
+            throw new Win32Exception((int)error);
+    }
+
+    /// <summary>Open a file or directory by ID for reading. Returns null if it is gone, in use or inaccessible.</summary>
     public static SafeFileHandle? OpenById(SafeFileHandle volumeHandle, FILE_ID_128 fileId)
-        => OpenById(volumeHandle, fileId, (uint)GENERIC_ACCESS_RIGHTS.GENERIC_READ, AllShare);
+        => OpenById(
+            volumeHandle, fileId, (uint)GENERIC_ACCESS_RIGHTS.GENERIC_READ,
+            FILE_SHARE_MODE.FILE_SHARE_READ | FILE_SHARE_MODE.FILE_SHARE_WRITE | FILE_SHARE_MODE.FILE_SHARE_DELETE);
 
-    public static SafeFileHandle? OpenById(SafeFileHandle volumeHandle, FILE_ID_128 fileId,
-        uint access, FILE_SHARE_MODE share)
+    internal static SafeFileHandle? OpenById(
+        SafeFileHandle volumeHandle, FILE_ID_128 fileId, uint access, FILE_SHARE_MODE share,
+        FILE_FLAGS_AND_ATTRIBUTES flags = 0)
     {
         var descriptor = new FILE_ID_DESCRIPTOR
         {
-            dwSize = 24,
-            Type = FILE_ID_TYPE.FileIdType,
-            Anonymous = new FILE_ID_DESCRIPTOR._Anonymous_e__Union()
-            {
-                ExtendedFileId = fileId
-            }
+            dwSize = (uint)Unsafe.SizeOf<FILE_ID_DESCRIPTOR>(),
+            Type = FILE_ID_TYPE.ExtendedFileIdType, // ReFS rejects 64-bit FileIdType
+            Anonymous = new FILE_ID_DESCRIPTOR._Anonymous_e__Union { ExtendedFileId = fileId },
         };
 
         var handle = OpenFileById(
-            volumeHandle,
-            in descriptor,
-            access,
-            share,
-            null,
-            FILE_FLAGS_AND_ATTRIBUTES.FILE_FLAG_BACKUP_SEMANTICS);
+            volumeHandle, in descriptor, access, share, null,
+            flags | FILE_FLAGS_AND_ATTRIBUTES.FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAGS_AND_ATTRIBUTES.FILE_FLAG_OPEN_REPARSE_POINT);
+        if (!handle.IsInvalid)
+            return handle;
 
-        if (handle.IsInvalid)
-            return null;
-
-        return handle;
+        handle.Dispose();
+        return null;
     }
 
-    public static unsafe FILE_ID_128? GetFileId(SafeFileHandle handle)
+    public static unsafe FILE_ID_128 GetFileId(SafeFileHandle handle)
     {
-        FILE_ID_INFO buf;
+        FILE_ID_INFO info;
         if (!GetFileInformationByHandleEx(
-            (HANDLE)handle.DangerousGetHandle(),
-            FILE_INFO_BY_HANDLE_CLASS.FileIdInfo,
-            &buf, (uint)sizeof(FILE_ID_INFO)))
-            return null;
+                (HANDLE)handle.DangerousGetHandle(), FILE_INFO_BY_HANDLE_CLASS.FileIdInfo,
+                &info, (uint)sizeof(FILE_ID_INFO)))
+            throw new Win32Exception();
 
-        return buf.FileId;
+        return info.FileId;
     }
 
-    public static unsafe long GetFileSize(SafeFileHandle handle)
+    /// <summary>
+    /// The allocated parts of a cluster-aligned region, relative to its start.
+    /// </summary>
+    public static unsafe List<ByteRange> QueryAllocatedRanges(
+        SafeFileHandle handle, long offset, long length, int clusterSize)
     {
-        FILE_STANDARD_INFO buf;
-        if (!GetFileInformationByHandleEx(
-                (HANDLE)handle.DangerousGetHandle(),
-                FILE_INFO_BY_HANDLE_CLASS.FileStandardInfo,
-                &buf, (uint)sizeof(FILE_STANDARD_INFO)))
-            return -1;
+        const int maxRanges = 256;
+        var buffer = stackalloc FILE_ALLOCATED_RANGE_BUFFER[maxRanges];
+        var result = new List<ByteRange>();
+        var end = offset + length;
+        var position = offset;
 
-        return buf.EndOfFile;
-    }
-
-    private const int MaxRanges = 1024;
-
-    private static readonly ThreadLocal<FILE_ALLOCATED_RANGE_BUFFER[]> QueryAllocatedRangesOutBuf =
-        new(static () => new FILE_ALLOCATED_RANGE_BUFFER[MaxRanges]);
-    public static IEnumerable<(long Offset, long Length)> QueryAllocatedRanges(SafeFileHandle handle, long offset, long length)
-    {
-        var outBuf = QueryImpl(handle, offset, length, out var success, out var bytesReturned);
-
-        if (!success)
+        while (position < end)
         {
-            var err = Marshal.GetLastPInvokeError();
-            if (err != ERROR_MORE_DATA)
-                yield break;
-        }
+            var query = new FILE_ALLOCATED_RANGE_BUFFER { FileOffset = position, Length = end - position };
+            var error = Control(
+                handle, FSCTL_QUERY_ALLOCATED_RANGES,
+                &query, sizeof(FILE_ALLOCATED_RANGE_BUFFER),
+                buffer, maxRanges * sizeof(FILE_ALLOCATED_RANGE_BUFFER), out var bytesReturned);
+            if (error is not (WIN32_ERROR.ERROR_SUCCESS or WIN32_ERROR.ERROR_MORE_DATA))
+                throw new Win32Exception((int)error);
 
-        var count = bytesReturned / Unsafe.SizeOf<FILE_ALLOCATED_RANGE_BUFFER>();
-        for (var i = 0; i < count; i++)
-        {
-            yield return (outBuf[i].FileOffset, outBuf[i].Length);
-        }
-
-        yield break;
-
-        // The unsafe pointer logic can't live inside the iterator
-        static unsafe FILE_ALLOCATED_RANGE_BUFFER[] QueryImpl(SafeFileHandle handle, long offset, long length, out BOOL success, out uint bytesReturned)
-        {
-            var inputRange = new FILE_ALLOCATED_RANGE_BUFFER
+            var count = (int)(bytesReturned / sizeof(FILE_ALLOCATED_RANGE_BUFFER));
+            for (var i = 0; i < count; i++)
             {
-                FileOffset = offset,
-                Length = length
-            };
-
-            var fileAllocatedRangeBuffers = QueryAllocatedRangesOutBuf.Value!;
-
-            fixed (FILE_ALLOCATED_RANGE_BUFFER* pOut = fileAllocatedRangeBuffers)
-            fixed (uint* pBytesReturned = &bytesReturned)
-            {
-                success = DeviceIoControl(
-                    (HANDLE)handle.DangerousGetHandle(),
-                    FSCTL_QUERY_ALLOCATED_RANGES,
-                    &inputRange, (uint)sizeof(FILE_ALLOCATED_RANGE_BUFFER), // in
-                    pOut, (uint)(MaxRanges * sizeof(FILE_ALLOCATED_RANGE_BUFFER)), // out
-                    pBytesReturned,
-                    null);
+                var rangeEnd = buffer[i].FileOffset + buffer[i].Length;
+                var alignedStart = buffer[i].FileOffset / clusterSize * clusterSize;
+                var alignedEnd = (rangeEnd + clusterSize - 1) / clusterSize * clusterSize;
+                AddMerged(result, new ByteRange(
+                    Math.Max(alignedStart, offset) - offset,
+                    Math.Min(alignedEnd, end) - offset));
+                position = rangeEnd;
             }
 
-            return fileAllocatedRangeBuffers;
+            if (error == WIN32_ERROR.ERROR_SUCCESS || count == 0)
+                break;
         }
+
+        return result;
     }
 
-    public static bool SetSparse(SafeFileHandle handle)
+    private static void AddMerged(List<ByteRange> ranges, ByteRange range)
     {
-        unsafe
+        if (ranges.Count > 0 && ranges[^1].End >= range.Start)
+            ranges[^1] = ranges[^1] with { End = Math.Max(ranges[^1].End, range.End) };
+        else
+            ranges.Add(range);
+    }
+
+    /// <summary>
+    /// The clusters backing a region. Extents may reach beyond the region; data that has not been
+    /// flushed or is stored in metadata has no clusters.
+    /// </summary>
+    public static unsafe List<Extent> GetExtents(SafeFileHandle handle, long offset, long length, int clusterSize)
+    {
+        const int bufferSize = 4096;
+        const int headerSize = 16; // ExtentCount, StartingVcn
+        var buffer = stackalloc long[bufferSize / sizeof(long)];
+        var result = new List<Extent>();
+        var endVcn = (offset + length + clusterSize - 1) / clusterSize;
+        var vcn = offset / clusterSize;
+
+        while (vcn < endVcn)
         {
-            int setSparse = 1;
-            uint bytesReturned;
-            return DeviceIoControl(
-                (HANDLE)handle.DangerousGetHandle(),
-                FSCTL_SET_SPARSE,
-                &setSparse, sizeof(int),
-                null, 0,
-                &bytesReturned,
-                null);
+            var input = new STARTING_VCN_INPUT_BUFFER { StartingVcn = vcn };
+            var error = Control(
+                handle, FSCTL_GET_RETRIEVAL_POINTERS,
+                &input, sizeof(STARTING_VCN_INPUT_BUFFER), buffer, bufferSize, out _);
+            if (error == WIN32_ERROR.ERROR_HANDLE_EOF)
+                break;
+            if (error is not (WIN32_ERROR.ERROR_SUCCESS or WIN32_ERROR.ERROR_MORE_DATA))
+                throw new Win32Exception((int)error);
+
+            var count = *(uint*)buffer;
+            if (count == 0)
+                break;
+
+            vcn = buffer[1];
+            var pairs = buffer + headerSize / sizeof(long); // (NextVcn, Lcn)
+            for (var i = 0; i < count && vcn < endVcn; i++)
+            {
+                var nextVcn = pairs[2 * i];
+                result.Add(new Extent(vcn * clusterSize, nextVcn * clusterSize, pairs[2 * i + 1]));
+                vcn = nextVcn;
+            }
         }
+
+        return result;
     }
 
-    public static unsafe bool SetZeroData(SafeFileHandle handle, long offset, long length)
+    /// <summary>The file's integrity stream checksum algorithm; 0 if integrity streams are off.</summary>
+    public static unsafe ushort GetChecksumAlgorithm(SafeFileHandle handle)
     {
-        var buf = new FILE_ZERO_DATA_INFORMATION()
-        {
-            FileOffset = offset,
-            BeyondFinalZero = offset + length
-        };
-            
-        uint bytesReturned;
-        return DeviceIoControl(
-            (HANDLE)handle.DangerousGetHandle(),
-            FSCTL_SET_ZERO_DATA,
-            &buf, (uint)sizeof(FILE_ZERO_DATA_INFORMATION),
-            null, 0,
-            &bytesReturned,
-            null);
+        FSCTL_GET_INTEGRITY_INFORMATION_BUFFER info;
+        ControlOrThrow(
+            handle, FSCTL_GET_INTEGRITY_INFORMATION, null, 0, &info, sizeof(FSCTL_GET_INTEGRITY_INFORMATION_BUFFER));
+
+        return info.ChecksumAlgorithm;
     }
 
-    public static unsafe bool LockRange(SafeFileHandle handle, long offset, long length)
-    {
-        var overlapped = new NativeOverlapped
-        {
-            OffsetLow = (int)(offset & 0xFFFFFFFF),
-            OffsetHigh = (int)(offset >> 32),
-        };
+    public static unsafe void SetSparse(SafeFileHandle handle) => ControlOrThrow(handle, FSCTL_SET_SPARSE, null, 0);
 
-        return LockFileEx(
-            (HANDLE)handle.DangerousGetHandle(),
-            LOCK_FILE_FLAGS.LOCKFILE_EXCLUSIVE_LOCK | LOCK_FILE_FLAGS.LOCKFILE_FAIL_IMMEDIATELY,
-            0,
-            (uint)(length & 0xFFFFFFFF),
-            (uint)(length >> 32),
-            &overlapped);
+    /// <summary>Zero a range. In a sparse file, this deallocates its clusters.</summary>
+    public static unsafe void SetZeroData(SafeFileHandle handle, long offset, long length)
+    {
+        var info = new FILE_ZERO_DATA_INFORMATION { FileOffset = offset, BeyondFinalZero = offset + length };
+        ControlOrThrow(handle, FSCTL_SET_ZERO_DATA, &info, sizeof(FILE_ZERO_DATA_INFORMATION));
     }
 
-    public static unsafe bool UnlockRange(SafeFileHandle handle, long offset, long length)
+    /// <summary>Clone a cluster-aligned range.</summary>
+    public static unsafe WIN32_ERROR CloneRange(
+        SafeFileHandle source, long sourceOffset, SafeFileHandle dest, long destOffset, long length)
     {
-        var overlapped = new NativeOverlapped
+        var data = new DUPLICATE_EXTENTS_DATA
         {
-            OffsetLow = (int)(offset & 0xFFFFFFFF),
-            OffsetHigh = (int)(offset >> 32),
+            FileHandle = (HANDLE)source.DangerousGetHandle(),
+            SourceFileOffset = sourceOffset,
+            TargetFileOffset = destOffset,
+            ByteCount = length,
         };
-
-        return UnlockFileEx(
-            (HANDLE)handle.DangerousGetHandle(),
-            0,
-            (uint)(length & 0xFFFFFFFF),
-            (uint)(length >> 32),
-            &overlapped);
+        return Control(
+            dest, FSCTL_DUPLICATE_EXTENTS_TO_FILE, &data, sizeof(DUPLICATE_EXTENTS_DATA), null, 0, out _);
     }
 
-    public static bool ReadBlock(SafeFileHandle handle, Span<byte> buffer, long offset)
+    /// <summary>Fill the buffer from the file. Returns false if the file ends first.</summary>
+    public static bool ReadExactly(SafeFileHandle handle, Span<byte> buffer, long offset)
     {
-        var overlapped = new NativeOverlapped
+        while (buffer.Length > 0)
         {
-            OffsetLow = (int)(offset & 0xFFFFFFFF),
-            OffsetHigh = (int)(offset >> 32),
-        };
-
-        if (!ReadFile(handle, buffer, out var bytesRead, ref overlapped))
-            return false;
-
-        return bytesRead == buffer.Length;
+            var read = RandomAccess.Read(handle, buffer, offset);
+            if (read == 0)
+                return false;
+            buffer = buffer[read..];
+            offset += read;
+        }
+        return true;
     }
 }

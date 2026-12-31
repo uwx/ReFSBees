@@ -1,103 +1,79 @@
+using System.Buffers;
 using System.IO.Hashing;
-using System.Runtime.CompilerServices;
 using Windows.Win32.Storage.FileSystem;
 
 namespace ReFSBees;
 
 public sealed class BlockHasher(IVolumeHandle volume, IHashTable hashTable) : IBlockHasher
 {
-    private static readonly ThreadLocal<byte[]> _4kClusterBuf = new(static () => new byte[4096]);
-    private static readonly ThreadLocal<byte[]> _64kClusterBuf = new(static () => new byte[65536]);
-    public IEnumerable<(HashEntry Existing, HashEntry New)> HashFile(FILE_ID_128 fileId)
+    private const int ReadSize = 1024 * 1024;
+
+    /// <summary>
+    /// Files whose data is not plainly on this volume. Reading some of them would even recall it from remote storage.
+    /// </summary>
+    internal const FileAttributes SkippedAttributes =
+        FileAttributes.Directory | FileAttributes.ReparsePoint | FileAttributes.Offline | FileAttributes.Encrypted
+        | (FileAttributes)FILE_FLAGS_AND_ATTRIBUTES.FILE_ATTRIBUTE_RECALL_ON_OPEN
+        | (FileAttributes)FILE_FLAGS_AND_ATTRIBUTES.FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
+
+    public void HashFile(FILE_ID_128 fileId, DuplicateHandler onDuplicate, CancellationToken cancellationToken = default)
     {
         using var handle = FileHelper.OpenById(volume.Handle, fileId);
-        if (handle is null)
-            yield break;
+        if (handle is null || (File.GetAttributes(handle) & SkippedAttributes) != 0)
+            return;
 
-        var fileSize = FileHelper.GetFileSize(handle);
-        if (fileSize <= 0)
-            yield break;
-
+        // ReFS never shares a partly used last cluster: cloning one gives the target a private copy.
         var clusterSize = volume.ClusterSize;
-        var buf = clusterSize switch
+        var length = RandomAccess.GetLength(handle) / clusterSize * clusterSize;
+        if (length == 0)
+            return;
+
+        // Cloning requires equal integrity settings, so keep files that differ from ever matching.
+        var seed = (long)FileHelper.GetChecksumAlgorithm(handle);
+
+        var buffer = ArrayPool<byte>.Shared.Rent(ReadSize);
+        try
         {
-            4096 => _4kClusterBuf.Value,
-            65536 => _64kClusterBuf.Value,
-            _ => new byte[clusterSize]
-        };
-
-        // Query allocated ranges to skip sparse holes
-        var allocatedRanges = FileHelper.QueryAllocatedRanges(handle, 0, fileSize);
-
-        // TODO improve the logic here to avoid the code duplication
-
-        bool gotRange = false;
-        foreach (var (rangeOffset, rangeLength) in allocatedRanges)
-        {
-            gotRange = true;
-            
-            // Align to cluster boundaries
-            var start = (rangeOffset / clusterSize) * clusterSize;
-            var end = rangeOffset + rangeLength;
-
-            for (var offset = start; offset < end; offset += clusterSize)
+            var resumeAt = 0L;
+            foreach (var range in FileHelper.QueryAllocatedRanges(handle, 0, length, clusterSize))
             {
-                if (!FileHelper.ReadBlock(handle, buf, offset))
-                    break;
-
-                // Skip all-zero blocks
-                if (IsAllZero(buf))
-                    continue;
-
-                var hash = XxHash64.HashToUInt64(buf);
-                var newEntry = new HashEntry(hash, fileId, offset);
-
-                // Check hash table for existing match
-                var existing = hashTable.Lookup(hash);
-                if (!existing.IsEmpty && (existing.FileId != fileId || existing.Offset != offset))
+                var offset = Math.Max(range.Start, resumeAt);
+                while (offset < range.End)
                 {
-                    // Hash hit — potential duplicate
-                    yield return (existing, newEntry);
-                }
+                    cancellationToken.ThrowIfCancellationRequested();
 
-                // Insert into hash table (regardless of hit/miss)
-                hashTable.Insert(newEntry);
+                    var chunk = buffer.AsSpan(0, (int)Math.Min(ReadSize, range.End - offset));
+                    if (!FileHelper.ReadExactly(handle, chunk, offset))
+                        return; // truncated meanwhile
+
+                    // A match may reach beyond the chunk, in which case reading continues after the match.
+                    var chunkEnd = offset + chunk.Length;
+                    var position = offset;
+                    while (position < chunkEnd)
+                    {
+                        var block = chunk.Slice((int)(position - offset), clusterSize);
+                        var next = position + clusterSize;
+
+                        if (block.ContainsAnyExcept((byte)0))
+                        {
+                            var candidate = new HashEntry(XxHash64.HashToUInt64(block, seed), fileId, position);
+                            var existing = hashTable.LookupOrInsert(candidate);
+                            if (!existing.IsEmpty && existing != candidate)
+                            {
+                                resumeAt = onDuplicate(existing, candidate, handle);
+                                next = Math.Max(next, resumeAt);
+                            }
+                        }
+
+                        position = next;
+                    }
+                    offset = position;
+                }
             }
         }
-
-        if (!gotRange)
+        finally
         {
-            // Entirely sparse or couldn't query - fall back to sequential read
-
-            for (var offset = 0; offset < fileSize; offset += clusterSize)
-            {
-                if (!FileHelper.ReadBlock(handle, buf, offset))
-                    break;
-
-                // Skip all-zero blocks
-                if (IsAllZero(buf))
-                    continue;
-
-                var hash = XxHash64.HashToUInt64(buf);
-                var newEntry = new HashEntry(hash, fileId, offset);
-
-                // Check hash table for existing match
-                var existing = hashTable.Lookup(hash);
-                if (!existing.IsEmpty && (existing.FileId != fileId || existing.Offset != offset))
-                {
-                    // Hash hit — potential duplicate
-                    yield return (existing, newEntry);
-                }
-
-                // Insert into hash table (regardless of hit/miss)
-                hashTable.Insert(newEntry);
-            }
+            ArrayPool<byte>.Shared.Return(buffer);
         }
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static bool IsAllZero(ReadOnlySpan<byte> data)
-    {
-        return !data.ContainsAnyExcept((byte)0);
     }
 }

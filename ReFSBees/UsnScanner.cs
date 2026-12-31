@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Runtime.InteropServices;
 using Windows.Win32.Foundation;
 using Windows.Win32.Storage.FileSystem;
@@ -6,217 +7,92 @@ using static Windows.Win32.PInvoke;
 
 namespace ReFSBees;
 
-public sealed class UsnScanner : IUsnScanner
+public sealed class UsnScanner(IVolumeHandle volume) : IUsnScanner
 {
-    private readonly IVolumeHandle _volume;
-
     private const uint DataChangeReasons =
-        0x00000001 | // USN_REASON_DATA_OVERWRITE
-        0x00000002 | // USN_REASON_DATA_EXTEND
-        0x00000004 | // USN_REASON_DATA_TRUNCATION
-        0x00000100;  // USN_REASON_FILE_CREATE
+        USN_REASON_DATA_OVERWRITE | USN_REASON_DATA_EXTEND | USN_REASON_DATA_TRUNCATION | USN_REASON_FILE_CREATE;
 
-    private const int ERROR_HANDLE_EOF = 38;
+    // For volumes without a journal. If it wraps while the daemon is not running, the volume is scanned anew.
+    private const ulong NewJournalSize = 64 * 1024 * 1024;
+    private const ulong NewJournalAllocationDelta = 8 * 1024 * 1024;
 
-    public UsnScanner(IVolumeHandle volume)
-    {
-        _volume = volume;
-    }
+    private readonly byte[] _buffer = GC.AllocateUninitializedArray<byte>(64 * 1024, pinned: true);
+
+    private HANDLE Handle => (HANDLE)volume.Handle.DangerousGetHandle();
 
     public (ulong JournalId, long FirstUsn, long NextUsn) QueryJournal()
     {
-        var outBuf = new byte[128];
-        unsafe
+        if (!TryQueryJournal(out var journal))
         {
-            if (!DeviceIoControl(_volume.Handle, FSCTL_QUERY_USN_JOURNAL,
-                ReadOnlySpan<byte>.Empty, outBuf.AsSpan(), out var bytesReturned, null))
-            {
-                throw new InvalidOperationException(
-                    $"FSCTL_QUERY_USN_JOURNAL failed: {Marshal.GetLastPInvokeError()}");
-            }
+            if (Marshal.GetLastPInvokeError() != (int)WIN32_ERROR.ERROR_JOURNAL_NOT_ACTIVE)
+                throw new Win32Exception();
+            CreateJournal();
+            if (!TryQueryJournal(out journal))
+                throw new Win32Exception();
         }
-
-        var journalId = BitConverter.ToUInt64(outBuf, 0);
-        var firstUsn = BitConverter.ToInt64(outBuf, 8);
-        var nextUsn = BitConverter.ToInt64(outBuf, 16);
-        return (journalId, firstUsn, nextUsn);
+        return (journal.UsnJournalID, journal.FirstUsn, journal.NextUsn);
     }
 
-    public IEnumerable<FileReference> EnumerateAllFiles(long startCursor = 0)
+    private unsafe bool TryQueryJournal(out USN_JOURNAL_DATA_V2 journal)
     {
-        var enumData = new MFT_ENUM_DATA_V1
-        {
-            StartFileReferenceNumber = (ulong)startCursor,
-            LowUsn = 0,
-            HighUsn = long.MaxValue,
-            MinMajorVersion = 2,
-            MaxMajorVersion = 3,
-        };
-
-        var outBuf = new byte[64 * 1024];
-
-        while (true)
-        {
-            var batch = EnumerateBatch(ref enumData, outBuf, out var done);
-            foreach (var fileRef in batch)
-                yield return fileRef;
-            if (done)
-                yield break;
-        }
+        uint bytesReturned;
+        fixed (USN_JOURNAL_DATA_V2* output = &journal)
+            return DeviceIoControl(
+                Handle, FSCTL_QUERY_USN_JOURNAL, null, 0,
+                output, (uint)sizeof(USN_JOURNAL_DATA_V2), &bytesReturned, null);
     }
 
-    private unsafe List<FileReference> EnumerateBatch(ref MFT_ENUM_DATA_V1 enumData, byte[] outBuf, out bool done)
+    private unsafe void CreateJournal()
     {
-        done = false;
-        var results = new List<FileReference>();
-
-        fixed (MFT_ENUM_DATA_V1* pInput = &enumData)
-        fixed (byte* pOut = outBuf)
-        {
-            uint bytesReturned;
-            if (!Windows.Win32.PInvoke.DeviceIoControl(
-                (HANDLE)_volume.Handle.DangerousGetHandle(),
-                FSCTL_ENUM_USN_DATA,
-                pInput, (uint)sizeof(MFT_ENUM_DATA_V1),
-                pOut, (uint)outBuf.Length,
-                &bytesReturned,
-                null))
-            {
-                var err = Marshal.GetLastPInvokeError();
-                if (err == ERROR_HANDLE_EOF)
-                {
-                    done = true;
-                    return results;
-                }
-                throw new InvalidOperationException($"FSCTL_ENUM_USN_DATA failed: {err}");
-            }
-
-            if (bytesReturned <= sizeof(long))
-            {
-                done = true;
-                return results;
-            }
-
-            enumData.StartFileReferenceNumber = *(ulong*)pOut;
-
-            var offset = sizeof(long);
-            while (offset < bytesReturned)
-            {
-                var recordSize = *(uint*)(pOut + offset);
-                if (recordSize == 0) break;
-
-                var fileRef = ParseUsnRecord(pOut, offset);
-                if (fileRef.HasValue)
-                    results.Add(fileRef.Value);
-
-                offset += (int)recordSize;
-            }
-        }
-
-        return results;
+        var input = new CREATE_USN_JOURNAL_DATA { MaximumSize = NewJournalSize, AllocationDelta = NewJournalAllocationDelta };
+        uint bytesReturned;
+        if (!DeviceIoControl(
+                Handle, FSCTL_CREATE_USN_JOURNAL, &input, (uint)sizeof(CREATE_USN_JOURNAL_DATA),
+                null, 0, &bytesReturned, null))
+            throw new Win32Exception();
     }
 
-    public IEnumerable<FileReference> ReadJournalChanges(long startUsn, out long nextUsn)
+    public unsafe JournalChanges? ReadChanges(ulong journalId, long startUsn)
     {
-        var (journalId, _, _) = QueryJournal();
-        var results = new List<FileReference>();
+        var journal = QueryJournal();
+        if (journal.JournalId != journalId || startUsn < journal.FirstUsn || startUsn > journal.NextUsn)
+            return null;
 
-        var readData = new READ_USN_JOURNAL_DATA_V1
+        var input = new READ_USN_JOURNAL_DATA_V1
         {
             StartUsn = startUsn,
             ReasonMask = DataChangeReasons,
-            ReturnOnlyOnClose = 0,
-            Timeout = 0,
-            BytesToWaitFor = 0,
+            // Files that are open for writing cannot be deduplicated. Their final record has all the reasons
+            // since they were opened.
+            ReturnOnlyOnClose = 1,
             UsnJournalID = journalId,
-            MinMajorVersion = 2,
+            MinMajorVersion = 3, // the first with 128-bit file IDs
             MaxMajorVersion = 3,
         };
 
-        var outBuf = new byte[64 * 1024];
-        long currentNextUsn = startUsn;
-
-        unsafe
+        fixed (byte* buffer = _buffer)
         {
-            fixed (byte* pOut = outBuf)
+            uint bytesReturned;
+            if (!DeviceIoControl(
+                    Handle, FSCTL_READ_USN_JOURNAL, &input, (uint)sizeof(READ_USN_JOURNAL_DATA_V1),
+                    buffer, (uint)_buffer.Length, &bytesReturned, null))
             {
-                uint bytesReturned;
-                READ_USN_JOURNAL_DATA_V1* pInput = &readData;
-                if (!Windows.Win32.PInvoke.DeviceIoControl(
-                    (HANDLE)_volume.Handle.DangerousGetHandle(),
-                    FSCTL_READ_USN_JOURNAL,
-                    pInput, (uint)sizeof(READ_USN_JOURNAL_DATA_V1),
-                    pOut, (uint)outBuf.Length,
-                    &bytesReturned,
-                    null))
-                {
-                    var err = Marshal.GetLastPInvokeError();
-                    if (err == ERROR_HANDLE_EOF)
-                    {
-                        nextUsn = currentNextUsn;
-                        return results;
-                    }
-                    throw new InvalidOperationException($"FSCTL_READ_USN_JOURNAL failed: {err}");
-                }
-
-                currentNextUsn = *(long*)pOut;
-
-                var offset = sizeof(long);
-                while (offset < bytesReturned)
-                {
-                    var recordSize = *(uint*)(pOut + offset);
-                    if (recordSize == 0) break;
-
-                    var reason = *(uint*)(pOut + offset + 40);
-                    if ((reason & DataChangeReasons) != 0)
-                    {
-                        var fileRef = ParseUsnRecord(pOut, offset);
-                        if (fileRef.HasValue)
-                            results.Add(fileRef.Value);
-                    }
-
-                    offset += (int)recordSize;
-                }
+                var error = Marshal.GetLastPInvokeError();
+                if (error == (int)WIN32_ERROR.ERROR_JOURNAL_ENTRY_DELETED)
+                    return null; // wrapped since the query
+                throw new Win32Exception(error);
             }
+
+            var files = new HashSet<FILE_ID_128>();
+            for (var offset = (uint)sizeof(long); offset < bytesReturned;)
+            {
+                var record = (USN_RECORD_V3*)(buffer + offset);
+                if (((FileAttributes)record->FileAttributes & BlockHasher.SkippedAttributes) == 0
+                    && record->ParentFileReferenceNumber != volume.StateDirectoryId)
+                    files.Add(record->FileReferenceNumber);
+                offset += record->RecordLength;
+            }
+            return new JournalChanges(files, *(long*)buffer);
         }
-
-        nextUsn = currentNextUsn;
-        return results;
-    }
-
-    private static unsafe FileReference? ParseUsnRecord(byte* pBuf, int offset)
-    {
-        var majorVersion = *(ushort*)(pBuf + offset + 4);
-        uint attrs;
-        FILE_ID_128 fileId;
-        long frn = 0;
-
-        if (majorVersion == 3)
-        {
-            var fileIdSpan = new ReadOnlySpan<byte>(pBuf + offset + 8, 16);
-            fileId = new FILE_ID_128(fileIdSpan);
-            attrs = *(uint*)(pBuf + offset + 52);
-        }
-        else if (majorVersion == 2)
-        {
-            frn = *(long*)(pBuf + offset + 8);
-            fileId = new FILE_ID_128(frn, 0);
-            attrs = *(uint*)(pBuf + offset + 52);
-        }
-        else
-        {
-            return null;
-        }
-
-        if ((attrs & (uint)FILE_FLAGS_AND_ATTRIBUTES.FILE_ATTRIBUTE_DIRECTORY) != 0)
-            return null;
-
-        var nameLength = *(ushort*)(pBuf + offset + 56);
-        var nameOffset = *(ushort*)(pBuf + offset + 58);
-        var name = new string((char*)(pBuf + offset + nameOffset), 0, nameLength / 2);
-        if (name.Equals(".refsbees", StringComparison.OrdinalIgnoreCase))
-            return null;
-
-        return new FileReference(frn, fileId);
     }
 }

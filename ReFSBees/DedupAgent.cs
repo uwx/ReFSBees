@@ -1,240 +1,183 @@
-using System.Runtime.InteropServices;
-using Windows.Win32.Foundation;
-using Windows.Win32.Storage.FileSystem;
-using Windows.Win32.System.Ioctl;
+using System.Buffers;
+using System.ComponentModel;
 using Microsoft.Win32.SafeHandles;
-using static Windows.Win32.PInvoke;
+using Windows.Win32.Foundation;
 
 namespace ReFSBees;
 
-public sealed class DedupAgent(IVolumeHandle volume) : IDedupAgent
+/// <param name="minDedupSize">Smallest number of bytes worth cloning, unless they make up a whole file.</param>
+public sealed class DedupAgent(IVolumeHandle volume, long minDedupSize = 0) : IDedupAgent
 {
+    private const int CompareSize = 1024 * 1024;
+
+    // Requests run one at a time: two at once could lock each other out of a shared file.
+    private readonly Lock _gate = new();
     private long _bytesDeduplicated;
-    private int _operationsPerformed;
-    private int _errorsEncountered;
+    private long _operationsPerformed;
+    private long _errorsEncountered;
 
-    public long BytesDeduplicated => _bytesDeduplicated;
-    public int OperationsPerformed => _operationsPerformed;
-    public int ErrorsEncountered => _errorsEncountered;
+    public long BytesDeduplicated => Interlocked.Read(ref _bytesDeduplicated);
+    public long OperationsPerformed => Interlocked.Read(ref _operationsPerformed);
+    public long ErrorsEncountered => Interlocked.Read(ref _errorsEncountered);
 
-    // 4 GB max per block clone operation
-    private const long MaxCloneSize = 4L * 1024 * 1024 * 1024 - 4096;
+    public DedupOutcome Deduplicate(DedupRequest request)
+    {
+        lock (_gate)
+        {
+            // FSCTL_DUPLICATE_EXTENTS_TO_FILE does not compare, so nobody may write to either file between
+            // the comparison and the clone. Byte-range locks do not stop writes through mapped views;
+            // denying write sharing does, because opening fails while a writable view exists.
+            using var dest = ExclusiveFile.Open(volume.Handle, request.DestFileId, write: true);
+            if (dest is null)
+                return DedupOutcome.InUse;
 
-    public bool Deduplicate(DedupRequest request)
+            if (request.SourceFileId == request.DestFileId)
+                return Deduplicate(request, dest, dest, canPunchSource: true);
+
+            using (var source = ExclusiveFile.Open(volume.Handle, request.SourceFileId))
+            {
+                if (source is null)
+                    return DedupOutcome.InUse;
+                if (Compare(source.Handle, dest.Handle, request).PunchSource.Count == 0)
+                    return Deduplicate(request, source, dest, canPunchSource: false);
+            }
+
+            // Opening for writing shuts out readers that do not share write access, so only do it when needed.
+            using var writableSource = ExclusiveFile.Open(volume.Handle, request.SourceFileId, write: true);
+            return writableSource is null
+                ? DedupOutcome.InUse
+                : Deduplicate(request, writableSource, dest, canPunchSource: true);
+        }
+    }
+
+    /// <summary>What to do to the parts of a region, relative to its start.</summary>
+    private readonly record struct Layout(List<ByteRange> ToClone, List<ByteRange> PunchDest, List<ByteRange> PunchSource);
+
+    private Layout Compare(SafeFileHandle source, SafeFileHandle dest, DedupRequest request)
     {
         var clusterSize = volume.ClusterSize;
+        var length = request.Length;
+        var sourceData = FileHelper.QueryAllocatedRanges(source, request.SourceOffset, length, clusterSize);
+        var destData = FileHelper.QueryAllocatedRanges(dest, request.DestOffset, length, clusterSize);
+        var shared = Ranges.SamePhysical(
+            FileHelper.GetExtents(source, request.SourceOffset, length, clusterSize), request.SourceOffset,
+            FileHelper.GetExtents(dest, request.DestOffset, length, clusterSize), request.DestOffset,
+            length, clusterSize);
 
-        // Open both files for reading + writing
-        // Source file needs read access, dest needs read+write
-        using var sourceHandle = FileHelper.OpenById(
-            volume.Handle, request.SourceFileId,
-            (uint)GENERIC_ACCESS_RIGHTS.GENERIC_READ,
-            FILE_SHARE_MODE.FILE_SHARE_READ | FILE_SHARE_MODE.FILE_SHARE_WRITE | FILE_SHARE_MODE.FILE_SHARE_DELETE);
+        return new Layout(
+            ToClone: Ranges.Intersect(Ranges.Intersect(sourceData, destData), Ranges.Complement(shared, length)),
+            PunchDest: Ranges.Intersect(destData, Ranges.Complement(sourceData, length)),
+            PunchSource: Ranges.Intersect(sourceData, Ranges.Complement(destData, length)));
+    }
 
-        using var destHandle = FileHelper.OpenById(
-            volume.Handle, request.DestFileId,
-            (uint)(GENERIC_ACCESS_RIGHTS.GENERIC_READ | GENERIC_ACCESS_RIGHTS.GENERIC_WRITE),
-            FILE_SHARE_MODE.FILE_SHARE_READ | FILE_SHARE_MODE.FILE_SHARE_WRITE | FILE_SHARE_MODE.FILE_SHARE_DELETE);
+    private DedupOutcome Deduplicate(DedupRequest request, ExclusiveFile sourceFile, ExclusiveFile destFile, bool canPunchSource)
+    {
+        var (source, dest) = (sourceFile.Handle, destFile.Handle);
+        var clusterSize = volume.ClusterSize;
+        var layout = Compare(source, dest, request);
+        var punchSource = canPunchSource ? layout.PunchSource : [];
 
-        if (sourceHandle is null || destHandle is null)
-        {
-            _errorsEncountered++;
-            return false;
-        }
+        var freed = layout.ToClone.Sum(static r => r.Length)
+                    + layout.PunchDest.Sum(static r => r.Length)
+                    + punchSource.Sum(static r => r.Length);
+        if (freed == 0)
+            return DedupOutcome.Shared;
 
-        // Canonical lock ordering: source FileId < dest FileId (guaranteed by resolver)
-        // Lock both regions exclusively
-        if (!FileHelper.LockRange(sourceHandle, request.SourceOffset, request.Length))
-        {
-            _errorsEncountered++;
-            return false;
-        }
+        var coversFile = request.Length == RandomAccess.GetLength(dest) / clusterSize * clusterSize;
+        if (freed < minDedupSize && !coversFile)
+            return DedupOutcome.Skipped;
+
+        if (Verify(sourceFile, destFile, request) is { } failure)
+            return failure;
 
         try
         {
-            if (!FileHelper.LockRange(destHandle, request.DestOffset, request.Length))
+            // Where one file has a hole and the other has zeros, make both a hole.
+            Punch(dest, request.DestOffset, layout.PunchDest);
+            Punch(source, request.SourceOffset, punchSource);
+
+            // ReFS cannot clone from a sparse file to a non-sparse one.
+            if (layout.ToClone.Count > 0 && IsSparse(source) && !IsSparse(dest))
+                FileHelper.SetSparse(dest);
+        }
+        catch (Win32Exception ex)
+        {
+            ReportError(request, ex.NativeErrorCode);
+            return DedupOutcome.Skipped;
+        }
+
+        foreach (var range in layout.ToClone)
+        {
+            if (sourceFile.IsWanted || destFile.IsWanted)
+                return DedupOutcome.InUse;
+
+            var error = FileHelper.CloneRange(
+                source, request.SourceOffset + range.Start, dest, request.DestOffset + range.Start, range.Length);
+            if (error == WIN32_ERROR.ERROR_BLOCK_TOO_MANY_REFERENCES)
+                return DedupOutcome.SourceFull;
+            if (error != WIN32_ERROR.ERROR_SUCCESS)
             {
-                _errorsEncountered++;
-                return false;
+                ReportError(request, (int)error);
+                return DedupOutcome.Skipped;
             }
 
-            try
+            Interlocked.Increment(ref _operationsPerformed);
+            Interlocked.Add(ref _bytesDeduplicated, range.Length);
+        }
+
+        return DedupOutcome.Shared;
+    }
+
+    private static bool IsSparse(SafeFileHandle handle) => (File.GetAttributes(handle) & FileAttributes.SparseFile) != 0;
+
+    private void Punch(SafeFileHandle handle, long offset, List<ByteRange> ranges)
+    {
+        if (ranges.Count == 0)
+            return;
+
+        if (!IsSparse(handle))
+            FileHelper.SetSparse(handle);
+        foreach (var range in ranges)
+        {
+            FileHelper.SetZeroData(handle, offset + range.Start, range.Length);
+            Interlocked.Add(ref _bytesDeduplicated, range.Length);
+        }
+    }
+
+    /// <summary>Compare the regions. Returns null if they match, or else the outcome of the request.</summary>
+    private static DedupOutcome? Verify(ExclusiveFile source, ExclusiveFile dest, DedupRequest request)
+    {
+        var buffer1 = ArrayPool<byte>.Shared.Rent(CompareSize);
+        var buffer2 = ArrayPool<byte>.Shared.Rent(CompareSize);
+        try
+        {
+            for (long offset = 0; offset < request.Length; offset += CompareSize)
             {
-                // Final content verification under locks
-                if (!VerifyContentMatch(sourceHandle, destHandle, request))
-                {
-                    _errorsEncountered++;
-                    return false;
-                }
+                if (source.IsWanted || dest.IsWanted)
+                    return DedupOutcome.InUse;
 
-                // Reconcile sparse layouts before cloning
-                ReconcileSparse(sourceHandle, destHandle, request);
-
-                // Execute block clone(s) — split if larger than 4 GB
-                var remaining = request.Length;
-                var srcOffset = request.SourceOffset;
-                var dstOffset = request.DestOffset;
-
-                while (remaining > 0)
-                {
-                    var chunkSize = Math.Min(remaining, MaxCloneSize);
-                    // Round down to cluster alignment
-                    chunkSize = (chunkSize / clusterSize) * clusterSize;
-                    if (chunkSize == 0) break;
-
-                    if (!ExecuteClone(sourceHandle, destHandle, srcOffset, dstOffset, chunkSize))
-                    {
-                        _errorsEncountered++;
-                        return false;
-                    }
-
-                    srcOffset += chunkSize;
-                    dstOffset += chunkSize;
-                    remaining -= chunkSize;
-                    _bytesDeduplicated += chunkSize;
-                    _operationsPerformed++;
-                }
-
-                return true;
+                var size = (int)Math.Min(CompareSize, request.Length - offset);
+                var a = buffer1.AsSpan(0, size);
+                var b = buffer2.AsSpan(0, size);
+                if (!FileHelper.ReadExactly(source.Handle, a, request.SourceOffset + offset)
+                    || !FileHelper.ReadExactly(dest.Handle, b, request.DestOffset + offset)
+                    || !a.SequenceEqual(b))
+                    return DedupOutcome.Skipped;
             }
-            finally
-            {
-                FileHelper.UnlockRange(destHandle, request.DestOffset, request.Length);
-            }
+            return null;
         }
         finally
         {
-            FileHelper.UnlockRange(sourceHandle, request.SourceOffset, request.Length);
+            ArrayPool<byte>.Shared.Return(buffer1);
+            ArrayPool<byte>.Shared.Return(buffer2);
         }
     }
 
-    private static readonly ThreadLocal<(byte[], byte[])> _4kClusterBuf = new(static () => (new byte[4096], new byte[4096]));
-    private static readonly ThreadLocal<(byte[], byte[])> _64kClusterBuf = new(static () => (new byte[65536], new byte[65536]));
-    private bool VerifyContentMatch(
-        SafeFileHandle source,
-        SafeFileHandle dest,
-        DedupRequest request)
+    private void ReportError(DedupRequest request, int error)
     {
-        var clusterSize = volume.ClusterSize;
-        var (buf1, buf2) = clusterSize switch
-        {
-            4096 => _4kClusterBuf.Value!,
-            65536 => _64kClusterBuf.Value!,
-            _ => (new byte[clusterSize], new byte[clusterSize])
-        };
-
-        for (long off = 0; off < request.Length; off += clusterSize)
-        {
-            if (!FileHelper.ReadBlock(source, buf1, request.SourceOffset + off) ||
-                !FileHelper.ReadBlock(dest, buf2, request.DestOffset + off))
-                return false;
-
-            if (!buf1.AsSpan().SequenceEqual(buf2.AsSpan()))
-                return false;
-        }
-
-        return true;
-    }
-
-    private void ReconcileSparse(
-        SafeFileHandle source,
-        SafeFileHandle dest,
-        DedupRequest request)
-    {
-        var clusterSize = volume.ClusterSize;
-        var srcRanges = FileHelper.QueryAllocatedRanges(source, request.SourceOffset, request.Length);
-        var destRanges = FileHelper.QueryAllocatedRanges(dest, request.DestOffset, request.Length);
-
-        // Find ranges that are sparse in source but allocated in dest, and vice versa
-        // We compute the union of all sparse holes and punch them in both files
-
-        var srcHoles = ComputeHoles(srcRanges, request.SourceOffset, request.Length);
-        var destHoles = ComputeHoles(destRanges, request.DestOffset, request.Length);
-
-        // We need to map holes from source-space and dest-space into the match region
-        // and punch holes in both files where either has a hole.
-
-        // Convert source holes to relative offsets from match start
-        foreach (var (holeOffset, holeLength) in srcHoles)
-        {
-            var relStart = holeOffset - request.SourceOffset;
-            var alignedStart = ((relStart + clusterSize - 1) / clusterSize) * clusterSize;
-            var alignedEnd = ((relStart + holeLength) / clusterSize) * clusterSize;
-            if (alignedEnd <= alignedStart) continue;
-
-            var alignedLength = alignedEnd - alignedStart;
-
-            // Punch in dest if this region is allocated there
-            var destAbsOffset = request.DestOffset + alignedStart;
-            FileHelper.SetSparse(dest);
-            FileHelper.SetZeroData(dest, destAbsOffset, alignedLength);
-        }
-
-        foreach (var (holeOffset, holeLength) in destHoles)
-        {
-            var relStart = holeOffset - request.DestOffset;
-            var alignedStart = ((relStart + clusterSize - 1) / clusterSize) * clusterSize;
-            var alignedEnd = ((relStart + holeLength) / clusterSize) * clusterSize;
-            if (alignedEnd <= alignedStart) continue;
-
-            var alignedLength = alignedEnd - alignedStart;
-
-            // Punch in source if this region is allocated there
-            var srcAbsOffset = request.SourceOffset + alignedStart;
-            FileHelper.SetSparse(source);
-            FileHelper.SetZeroData(source, srcAbsOffset, alignedLength);
-        }
-    }
-
-    private static IEnumerable<(long Offset, long Length)> ComputeHoles(
-        IEnumerable<(long Offset, long Length)> allocatedRanges,
-        long regionStart, long regionLength)
-    {
-        var current = regionStart;
-        var regionEnd = regionStart + regionLength;
-
-        foreach (var (offset, length) in allocatedRanges.OrderBy(static r => r.Offset))
-        {
-            if (offset > current)
-            {
-                yield return (current, Math.Min(offset, regionEnd) - current);
-            }
-            current = Math.Max(current, offset + length);
-        }
-
-        if (current < regionEnd)
-        {
-            yield return (current, regionEnd - current);
-        }
-    }
-
-    private static unsafe bool ExecuteClone(
-        SafeFileHandle source,
-        SafeFileHandle dest,
-        long srcOffset, long dstOffset, long length)
-    {
-        var dupData = new DUPLICATE_EXTENTS_DATA
-        {
-            FileHandle = (HANDLE)source.DangerousGetHandle(),
-            SourceFileOffset = srcOffset,
-            TargetFileOffset = dstOffset,
-            ByteCount = length,
-        };
-
-        uint bytesReturned;
-        if (!DeviceIoControl(
-                (HANDLE)dest.DangerousGetHandle(),
-                FSCTL_DUPLICATE_EXTENTS_TO_FILE,
-                &dupData, (uint)sizeof(DUPLICATE_EXTENTS_DATA),
-                null, 0,
-                &bytesReturned,
-                null))
-        {
-            var err = Marshal.GetLastPInvokeError();
-            Console.Error.WriteLine($"  FSCTL_DUPLICATE_EXTENTS_TO_FILE failed: {Marshal.GetExceptionForHR(err)}");
-            return false;
-        }
-
-        return true;
+        Interlocked.Increment(ref _errorsEncountered);
+        Console.Error.WriteLine(
+            $"Cannot clone {request.Length} bytes from {request.SourceFileId}+{request.SourceOffset} " +
+            $"to {request.DestFileId}+{request.DestOffset}: {new Win32Exception(error).Message}");
     }
 }

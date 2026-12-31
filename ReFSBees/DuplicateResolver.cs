@@ -1,90 +1,97 @@
+using System.Buffers;
+using Microsoft.Win32.SafeHandles;
+
 namespace ReFSBees;
 
-public sealed class DuplicateResolver(IVolumeHandle volume, IHashTable hashTable) : IDuplicateResolver
+public sealed class DuplicateResolver(IVolumeHandle volume) : IDuplicateResolver
 {
-    private static readonly ThreadLocal<(byte[], byte[])> _4kClusterBuf = new(static () => (new byte[4096], new byte[4096]));
-    private static readonly ThreadLocal<(byte[], byte[])> _64kClusterBuf = new(static () => (new byte[65536], new byte[65536]));
-    public DedupRequest? Resolve(HashEntry existing, HashEntry candidate)
+    /// <summary>
+    /// Longest region per request. Writers are locked out of both files while a request is executed,
+    /// so this bounds how long they may be kept waiting.
+    /// </summary>
+    public const long MaxRegionSize = 16 * 1024 * 1024;
+
+    private const int MinCompareSize = 64 * 1024;
+    private const int MaxCompareSize = 1024 * 1024;
+
+    public DedupRequest? Resolve(HashEntry existing, HashEntry candidate, SafeFileHandle candidateHandle, long floor = 0)
     {
         var clusterSize = volume.ClusterSize;
-
         using var existingHandle = FileHelper.OpenById(volume.Handle, existing.FileId);
-        using var candidateHandle = FileHelper.OpenById(volume.Handle, candidate.FileId);
-
-        if (existingHandle is null || candidateHandle is null)
+        if (existingHandle is null)
             return null;
 
-        var existingSize = FileHelper.GetFileSize(existingHandle);
-        var candidateSize = FileHelper.GetFileSize(candidateHandle);
+        var existingEnd = RandomAccess.GetLength(existingHandle) / clusterSize * clusterSize;
+        var candidateEnd = RandomAccess.GetLength(candidateHandle) / clusterSize * clusterSize;
 
-        if (existingSize < 0 || candidateSize < 0)
+        var maxLength = MaxRegionSize;
+        if (existing.FileId == candidate.FileId)
+            maxLength = Math.Min(maxLength, Math.Abs(existing.Offset - candidate.Offset)); // regions must not overlap
+
+        var maxForward = Math.Min(maxLength, Math.Min(existingEnd - existing.Offset, candidateEnd - candidate.Offset));
+        if (maxForward <= 0)
             return null;
 
-        // Verify the initial block match with content comparison
-        var (buf1, buf2) = clusterSize switch
+        var alreadyShared = Ranges.SamePhysical(
+            FileHelper.GetExtents(existingHandle, existing.Offset, maxForward, clusterSize), existing.Offset,
+            FileHelper.GetExtents(candidateHandle, candidate.Offset, maxForward, clusterSize), candidate.Offset,
+            maxForward, clusterSize);
+        if (alreadyShared is [{ Start: 0 } shared, ..])
+            return new DedupRequest(
+                existing.FileId, candidate.FileId, existing.Offset, candidate.Offset, shared.Length, AlreadyShared: true);
+
+        var buffer1 = ArrayPool<byte>.Shared.Rent(MaxCompareSize);
+        var buffer2 = ArrayPool<byte>.Shared.Rent(MaxCompareSize);
+        try
         {
-            4096 => _4kClusterBuf.Value!,
-            65536 => _64kClusterBuf.Value!,
-            _ => (new byte[clusterSize], new byte[clusterSize])
-        };
+            var forward = 0L;
+            for (var size = MinCompareSize; forward < maxForward; size = Math.Min(size * 2, MaxCompareSize))
+            {
+                var chunkSize = (int)Math.Min(size, maxForward - forward);
+                var a = buffer1.AsSpan(0, chunkSize);
+                var b = buffer2.AsSpan(0, chunkSize);
+                if (!FileHelper.ReadExactly(existingHandle, a, existing.Offset + forward)
+                    || !FileHelper.ReadExactly(candidateHandle, b, candidate.Offset + forward))
+                    break;
 
-        if (!FileHelper.ReadBlock(existingHandle, buf1, existing.Offset) ||
-            !FileHelper.ReadBlock(candidateHandle, buf2, candidate.Offset))
-            return null;
+                var matching = a.CommonPrefixLength(b) / clusterSize * clusterSize;
+                forward += matching;
+                if (matching < chunkSize)
+                    break;
+            }
 
-        if (!buf1.AsSpan().SequenceEqual(buf2.AsSpan()))
-            return null; // Hash collision, not a real match
+            if (forward == 0)
+                return null; // hash collision, or the existing file has changed
 
-        // Extend forward
-        var matchStart = existing.Offset;
-        var matchStartCand = candidate.Offset;
-        var matchLength = (long)clusterSize;
+            var backward = 0L;
+            var maxBackward = Math.Min(maxLength - forward, Math.Min(existing.Offset, candidate.Offset - floor));
+            for (var size = MinCompareSize; backward < maxBackward; size = Math.Min(size * 2, MaxCompareSize))
+            {
+                var chunkSize = (int)Math.Min(size, maxBackward - backward);
+                var a = buffer1.AsSpan(0, chunkSize);
+                var b = buffer2.AsSpan(0, chunkSize);
+                if (!FileHelper.ReadExactly(existingHandle, a, existing.Offset - backward - chunkSize)
+                    || !FileHelper.ReadExactly(candidateHandle, b, candidate.Offset - backward - chunkSize))
+                    break;
 
-        while (true)
-        {
-            var nextExisting = existing.Offset + matchLength;
-            var nextCandidate = candidate.Offset + matchLength;
+                var start = chunkSize;
+                while (start > 0 && a.Slice(start - clusterSize, clusterSize).SequenceEqual(b.Slice(start - clusterSize, clusterSize)))
+                    start -= clusterSize;
+                backward += chunkSize - start;
+                if (start > 0)
+                    break;
+            }
 
-            if (nextExisting + clusterSize > existingSize || nextCandidate + clusterSize > candidateSize)
-                break;
-
-            if (!FileHelper.ReadBlock(existingHandle, buf1, nextExisting) ||
-                !FileHelper.ReadBlock(candidateHandle, buf2, nextCandidate))
-                break;
-
-            if (!buf1.AsSpan().SequenceEqual(buf2.AsSpan()))
-                break;
-
-            matchLength += clusterSize;
+            // The existing block is always the source. The other way round, blocks that were
+            // already pointed at it would keep its clusters alive and nothing would be freed.
+            return new DedupRequest(
+                existing.FileId, candidate.FileId,
+                existing.Offset - backward, candidate.Offset - backward, forward + backward);
         }
-
-        // Extend backward
-        while (matchStart > 0 && matchStartCand > 0)
+        finally
         {
-            var prevExisting = matchStart - clusterSize;
-            var prevCandidate = matchStartCand - clusterSize;
-
-            if (prevExisting < 0 || prevCandidate < 0)
-                break;
-
-            if (!FileHelper.ReadBlock(existingHandle, buf1, prevExisting) ||
-                !FileHelper.ReadBlock(candidateHandle, buf2, prevCandidate))
-                break;
-
-            if (!buf1.AsSpan().SequenceEqual(buf2.AsSpan()))
-                break;
-
-            matchStart = prevExisting;
-            matchStartCand = prevCandidate;
-            matchLength += clusterSize;
+            ArrayPool<byte>.Shared.Return(buffer1);
+            ArrayPool<byte>.Shared.Return(buffer2);
         }
-
-        // Promote the existing entry in the hash table (it produced a real match)
-        hashTable.Promote(existing.Hash, existing.FileId, existing.Offset);
-
-        // Canonical order: source = lower FileId (for lock ordering in DedupAgent)
-        return existing.FileId.CompareTo(candidate.FileId) <= 0
-            ? new DedupRequest(existing.FileId, candidate.FileId, matchStart, matchStartCand, matchLength)
-            : new DedupRequest(candidate.FileId, existing.FileId, matchStartCand, matchStart, matchLength);
     }
 }

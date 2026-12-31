@@ -1,4 +1,5 @@
-﻿using System.Diagnostics.CodeAnalysis;
+using System.Diagnostics.CodeAnalysis;
+using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
@@ -39,12 +40,6 @@ public partial struct FILE_ID_128 : IComparable<FILE_ID_128>, IEquatable<FILE_ID
     }
     
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public unsafe FILE_ID_128(ReadOnlySpan<byte> bytes)
-    {
-        Unsafe.WriteUnaligned(ref Unsafe.AsRef(in Identifier.Value[8]), bytes);
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public FILE_ID_128(long lo, long hi)
     {
         LowPart = lo;
@@ -72,6 +67,12 @@ public partial struct FILE_ID_128 : IComparable<FILE_ID_128>, IEquatable<FILE_ID
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public readonly override string ToString() => $"{HighPart:X16}{LowPart:X16}";
+
+    /// <summary>Inverse of <see cref="ToString"/>.</summary>
+    public static FILE_ID_128 Parse(string text)
+        => new(
+            long.Parse(text.AsSpan(16), NumberStyles.HexNumber, CultureInfo.InvariantCulture),
+            long.Parse(text.AsSpan(0, 16), NumberStyles.HexNumber, CultureInfo.InvariantCulture));
     
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static unsafe bool operator ==(FILE_ID_128 left, FILE_ID_128 right)

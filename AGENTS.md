@@ -15,7 +15,7 @@ ReFSBees is a best-effort block-level deduplication daemon for ReFS on Windows, 
 
 The daemon has a pipeline of logical stages:
 
-1. **USN Scanner** — discovers files to process. Uses `FSCTL_ENUM_USN_DATA` for the initial full-volume crawl, then `FSCTL_READ_USN_JOURNAL` for incremental change tracking.
+1. **Scanners** — discovers files to process. `DirectoryWalker` walks the directory tree by file ID for the initial crawl (ReFS does not implement `FSCTL_ENUM_USN_DATA`); `UsnScanner` reads `FSCTL_READ_USN_JOURNAL` for changes, also during the crawl.
 2. **Block Hasher** — opens files via `OpenFileById`, reads cluster-aligned blocks, hashes with xxHash64, and looks up/inserts into the hash table.
 3. **Duplicate Resolver** — on hash table hits, performs byte-for-byte content comparison (mandatory since `FSCTL_DUPLICATE_EXTENTS_TO_FILE` does NOT verify content), then extends matches forward/backward.
 4. **Dedup Agent** — issues `DeviceIoControl(FSCTL_DUPLICATE_EXTENTS_TO_FILE)` for verified matches.
@@ -27,10 +27,12 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for full details.
 
 | API | Usage |
 |---|---|
-| `FSCTL_ENUM_USN_DATA` | Initial volume enumeration (walk file references) |
+| `GetFileInformationByHandleEx(FileIdExtdDirectoryInfo)` | Initial volume enumeration (list directories with 128-bit file IDs) |
+| `FSCTL_CREATE_USN_JOURNAL` | ReFS volumes have no journal by default |
+| `FSCTL_GET_RETRIEVAL_POINTERS` | Detect regions that already share clusters |
 | `FSCTL_QUERY_USN_JOURNAL` / `FSCTL_READ_USN_JOURNAL` | Incremental change detection via USN Change Journal |
 | `GetFileInformationByHandleEx(FileIdInfo)` | Get 128-bit file ID (`FILE_ID_128`) |
-| `OpenFileById` | Open file handle from 128-bit file ID |
+| `OpenFileById` | Open file handle from 128-bit file ID (`ExtendedFileIdType`; ReFS rejects `FileIdType`) |
 | `FSCTL_DUPLICATE_EXTENTS_TO_FILE` | ReFS block cloning (the actual dedup operation) |
 | `FSCTL_QUERY_ALLOCATED_RANGES` | Query which byte ranges are allocated vs. sparse holes |
 | `FSCTL_SET_SPARSE` / `FSCTL_SET_ZERO_DATA` | Reconcile sparse layouts before block cloning |
@@ -39,12 +41,14 @@ All of these are native Win32 APIs. Use [CsWin32](https://github.com/microsoft/C
 
 ## Critical Constraints
 
-- **Content verification is mandatory** — `FSCTL_DUPLICATE_EXTENTS_TO_FILE` blindly remaps clusters. Always `memcmp` before cloning.
+- **Content verification is mandatory** — `FSCTL_DUPLICATE_EXTENTS_TO_FILE` blindly remaps clusters. Always `memcmp` before cloning, with both files opened as `ExclusiveFile`: without `FILE_SHARE_WRITE`, and with an oplock so that others wait instead of failing. Byte-range locks are not enough: writes through mapped views ignore them.
 - **Cluster alignment** — all block clone offsets/lengths must be multiples of the ReFS cluster size (4 KB or 64 KB).
 - **4 GB limit** per block clone operation.
 - **Same volume** — source and destination must be on the same ReFS volume.
 - **Integrity Streams** — both files must have matching Integrity Streams settings.
 - **Sparse files** — if source is sparse, destination must also be sparse.
+- **Partial last cluster** — cloning it succeeds but allocates a private copy, so never do it.
+- **Reference limit** — about 8175 references per cluster, then `ERROR_BLOCK_TOO_MANY_REFERENCES`.
 - **Admin privileges required** for volume handle access, USN journal, and block cloning.
 
 ## Differences from Original bees
@@ -53,7 +57,7 @@ All of these are native Win32 APIs. Use [CsWin32](https://github.com/microsoft/C
 |---|---|---|
 | Hash | CRC64 | xxHash64 |
 | Change tracking | btrfs `min_transid` / `TREE_SEARCH_V2` | USN Change Journal |
-| Initial scan | btrfs extent tree | `FSCTL_ENUM_USN_DATA` |
+| Initial scan | btrfs extent tree | Directory tree walk by file ID |
 | File identity | Physical block address → `LOGICAL_INO` | `FILE_ID_128` → `OpenFileById` |
 | Dedup ioctl | `FILE_EXTENT_SAME` (content-verified) | `FSCTL_DUPLICATE_EXTENTS_TO_FILE` (no verification) |
 | Hash table entry | 16 bytes (hash + phys addr) | 32 bytes (hash + FileId128 + offset) |
@@ -68,4 +72,4 @@ All of these are native Win32 APIs. Use [CsWin32](https://github.com/microsoft/C
 ## Persistence
 
 - `refsbees-hashtable.dat` — memory-mapped hash table, periodically flushed
-- `refsbees-state.json` — scan cursor: USN journal ID, last USN, initial scan progress
+- `refsbees-state.json` — scan cursor: USN journal ID, last USN, directories the initial scan has yet to visit

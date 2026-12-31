@@ -1,0 +1,65 @@
+using System.ComponentModel;
+using Microsoft.Win32.SafeHandles;
+using Windows.Win32.Storage.FileSystem;
+
+namespace ReFSBees;
+
+/// <summary>Runs files through the hash, resolve and clone stages. Thread-safe.</summary>
+public sealed class FileProcessor(
+    IVolumeHandle volume, IHashTable hashTable, IBlockHasher hasher, IDuplicateResolver resolver, IDedupAgent agent)
+{
+    private long _unreadableFiles;
+
+    public long UnreadableFiles => Interlocked.Read(ref _unreadableFiles);
+
+    /// <returns>False if duplicates were found but files were in use, so that trying again later may help.</returns>
+    public bool Process(FILE_ID_128 fileId, CancellationToken cancellationToken = default)
+    {
+        var inUse = false;
+        var floor = 0L; // everything before this has been cloned
+        DedupRequest? exhausted = null; // the last request whose source clusters could not be shared any further
+
+        try
+        {
+            hasher.HashFile(fileId, OnDuplicate, cancellationToken);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or Win32Exception)
+        {
+            // Locked regions, checksum errors and the like only affect this file.
+            Interlocked.Increment(ref _unreadableFiles);
+            Console.Error.WriteLine($"Skipping file {fileId}: {ex.Message}");
+        }
+        return !inUse;
+
+        long OnDuplicate(HashEntry existing, HashEntry candidate, SafeFileHandle candidateHandle)
+        {
+            if (!IsExhausted(existing)
+                && resolver.Resolve(existing, candidate, candidateHandle, floor) is { } request)
+            {
+                var outcome = request.AlreadyShared ? DedupOutcome.Shared : agent.Deduplicate(request);
+                if (outcome != DedupOutcome.SourceFull)
+                {
+                    inUse |= outcome == DedupOutcome.InUse;
+                    hashTable.Promote(existing);
+
+                    // If nothing was cloned, a later match may still extend back over this region.
+                    var end = request.DestOffset + request.Length;
+                    if (outcome == DedupOutcome.Shared)
+                        floor = end;
+                    return end;
+                }
+                exhausted = request;
+            }
+
+            // The existing block is of no use to later files, but this one is.
+            hashTable.Replace(existing, candidate);
+            return candidate.Offset + volume.ClusterSize;
+        }
+
+        bool IsExhausted(HashEntry entry)
+            => exhausted is { } request
+               && entry.FileId == request.SourceFileId
+               && entry.Offset >= request.SourceOffset
+               && entry.Offset < request.SourceOffset + request.Length;
+    }
+}

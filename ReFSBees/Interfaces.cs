@@ -1,5 +1,5 @@
-using Windows.Win32.Storage.FileSystem;
 using Microsoft.Win32.SafeHandles;
+using Windows.Win32.Storage.FileSystem;
 
 namespace ReFSBees;
 
@@ -8,8 +8,8 @@ namespace ReFSBees;
 /// </summary>
 public interface IVolumeHandle : IDisposable
 {
-    /// <summary>Volume path (e.g. "\\.\Z:").</summary>
-    string VolumePath { get; }
+    /// <summary>Root directory of the volume, with a trailing backslash (e.g. "Z:\").</summary>
+    string RootPath { get; }
 
     /// <summary>Cluster size in bytes (4096 or 65536 for ReFS).</summary>
     int ClusterSize { get; }
@@ -19,29 +19,24 @@ public interface IVolumeHandle : IDisposable
 
     /// <summary>Path to the .refsbees state directory on this volume.</summary>
     string StateDirectory { get; }
+
+    /// <summary>File ID of <see cref="StateDirectory"/>, whose files are never scanned.</summary>
+    FILE_ID_128 StateDirectoryId { get; }
 }
 
 /// <summary>
-/// Scans a volume for files to process, both initial and incremental.
+/// Reports changed files from the volume's USN journal.
 /// </summary>
 public interface IUsnScanner
 {
-    /// <summary>
-    /// Perform a full volume enumeration via FSCTL_ENUM_USN_DATA.
-    /// Yields file references for every file on the volume.
-    /// </summary>
-    IEnumerable<FileReference> EnumerateAllFiles(long startCursor = 0);
-
-    /// <summary>
-    /// Read USN journal entries from the given USN forward.
-    /// Yields file references for files with data changes.
-    /// </summary>
-    IEnumerable<FileReference> ReadJournalChanges(long startUsn, out long nextUsn);
-
-    /// <summary>
-    /// Query the current USN journal state.
-    /// </summary>
+    /// <summary>Query the current USN journal state, creating the journal if the volume has none.</summary>
     (ulong JournalId, long FirstUsn, long NextUsn) QueryJournal();
+
+    /// <summary>
+    /// Read the next batch of files whose data changed and that have since been closed.
+    /// Returns null if the journal no longer holds the records from <paramref name="startUsn"/> on.
+    /// </summary>
+    JournalChanges? ReadChanges(ulong journalId, long startUsn);
 }
 
 /// <summary>
@@ -49,26 +44,33 @@ public interface IUsnScanner
 /// </summary>
 public interface IHashTable : IDisposable
 {
-    /// <summary>
-    /// Look up a hash value. Returns the entry if found, or an empty entry if not.
-    /// </summary>
+    /// <summary>Look up a hash value. Returns an empty entry if there is none.</summary>
     HashEntry Lookup(ulong hash);
 
     /// <summary>
-    /// Insert or update an entry. Returns the previous entry at that slot (may be empty).
+    /// Return the entry with the same hash (possibly <paramref name="entry"/> itself), or insert
+    /// <paramref name="entry"/> and return an empty one.
     /// </summary>
-    HashEntry Insert(HashEntry entry);
+    HashEntry LookupOrInsert(HashEntry entry);
 
-    /// <summary>
-    /// Promote an entry to the front of its bucket (on confirmed dedup match).
-    /// </summary>
-    void Promote(ulong hash, FILE_ID_128 fileId, long offset);
+    /// <summary>Replace an entry that turned out to be unusable. Does nothing if it is gone.</summary>
+    void Replace(HashEntry old, HashEntry replacement);
 
-    /// <summary>
-    /// Flush dirty pages to disk.
-    /// </summary>
+    /// <summary>Move an entry to the front of its bucket (on confirmed dedup match).</summary>
+    void Promote(HashEntry entry);
+
+    /// <summary>Flush dirty pages to disk.</summary>
     void Flush();
 }
+
+/// <summary>
+/// Handles a block whose hash is already known.
+/// </summary>
+/// <param name="existing">The known block.</param>
+/// <param name="candidate">The block just read.</param>
+/// <param name="candidateHandle">Open handle to the candidate's file.</param>
+/// <returns>The offset in the candidate's file at which to continue.</returns>
+public delegate long DuplicateHandler(HashEntry existing, HashEntry candidate, SafeFileHandle candidateHandle);
 
 /// <summary>
 /// Reads file blocks and computes xxHash64 hashes.
@@ -76,10 +78,10 @@ public interface IHashTable : IDisposable
 public interface IBlockHasher
 {
     /// <summary>
-    /// Hash all allocated blocks of a file. For each block, checks the hash table
-    /// and yields candidate duplicate pairs on hash hits.
+    /// Hash the allocated blocks of a file, adding unknown ones to the hash table and
+    /// reporting known ones to <paramref name="onDuplicate"/>.
     /// </summary>
-    IEnumerable<(HashEntry Existing, HashEntry New)> HashFile(FILE_ID_128 fileId);
+    void HashFile(FILE_ID_128 fileId, DuplicateHandler onDuplicate, CancellationToken cancellationToken = default);
 }
 
 /// <summary>
@@ -89,9 +91,10 @@ public interface IDuplicateResolver
 {
     /// <summary>
     /// Verify that two blocks are byte-identical and extend the match region.
-    /// Returns a DedupRequest if verified, or null if it was a hash collision.
+    /// Returns null if the existing entry is unusable: its file is gone or its content differs.
     /// </summary>
-    DedupRequest? Resolve(HashEntry existing, HashEntry candidate);
+    /// <param name="floor">Offset in the candidate's file below which the match is not extended.</param>
+    DedupRequest? Resolve(HashEntry existing, HashEntry candidate, SafeFileHandle candidateHandle, long floor = 0);
 }
 
 /// <summary>
@@ -99,19 +102,17 @@ public interface IDuplicateResolver
 /// </summary>
 public interface IDedupAgent
 {
-    /// <summary>
-    /// Execute a verified dedup request. Returns true if the clone succeeded.
-    /// </summary>
-    bool Deduplicate(DedupRequest request);
+    /// <summary>Verify the request's content again, with writers excluded, and clone it.</summary>
+    DedupOutcome Deduplicate(DedupRequest request);
 
-    /// <summary>Statistics: total bytes deduplicated.</summary>
+    /// <summary>Statistics: bytes of files redirected to shared clusters or turned into holes.</summary>
     long BytesDeduplicated { get; }
 
-    /// <summary>Statistics: total operations performed.</summary>
-    int OperationsPerformed { get; }
+    /// <summary>Statistics: total clone operations performed.</summary>
+    long OperationsPerformed { get; }
 
-    /// <summary>Statistics: total errors encountered.</summary>
-    int ErrorsEncountered { get; }
+    /// <summary>Statistics: clone operations that failed.</summary>
+    long ErrorsEncountered { get; }
 }
 
 /// <summary>

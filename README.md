@@ -6,9 +6,9 @@ ReFSBees is a port/adaptation of [Zygo/bees](https://github.com/Zygo/bees) (Best
 
 ## How It Works
 
-1. **Initial crawl** — On first run, ReFSBees enumerates every file on the volume using `FSCTL_ENUM_USN_DATA`, which walks the file reference table (analogous to scanning the btrfs extent tree).
+1. **Initial crawl** — On first run, ReFSBees finds every file on the volume by walking the directory tree by file ID. An interrupted crawl resumes where it stopped. (ReFS does not implement `FSCTL_ENUM_USN_DATA`.)
 
-2. **Incremental updates** — After the initial crawl, ReFSBees monitors the USN Change Journal (`FSCTL_QUERY_USN_JOURNAL` / `FSCTL_READ_USN_JOURNAL`) to discover only files that have been created or modified since the last scan position.
+2. **Incremental updates** — During and after the initial crawl, ReFSBees monitors the USN Change Journal (`FSCTL_QUERY_USN_JOURNAL` / `FSCTL_READ_USN_JOURNAL`) to discover only files that have been created or modified since the last scan position. Files are processed once they are closed. If the volume has no journal, ReFSBees creates one (64 MB).
 
 3. **Block hashing** — Each file's data is read in cluster-aligned blocks (4 KB or 64 KB, matching the volume's ReFS cluster size) and hashed with **xxHash64**. Hash→(FileId, Offset) pairs are inserted into a fixed-size, memory-mapped hash table.
 
@@ -25,7 +25,7 @@ ReFSBees is a port/adaptation of [Zygo/bees](https://github.com/Zygo/bees) (Best
 | Filesystem | btrfs | ReFS |
 | Hash algorithm | CRC64 | xxHash64 |
 | Scan mechanism | `TREE_SEARCH_V2` with `min_transid` | USN Change Journal |
-| Initial enumeration | btrfs extent tree walk | `FSCTL_ENUM_USN_DATA` |
+| Initial enumeration | btrfs extent tree walk | Directory tree walk by file ID |
 | Hash table value | Physical block address | `FILE_ID_128` + logical offset |
 | Reverse mapping | `LOGICAL_INO` ioctl | `OpenFileById` via stored file ID |
 | Dedupe ioctl | `FILE_EXTENT_SAME` (content-verified) | `FSCTL_DUPLICATE_EXTENTS_TO_FILE` (requires explicit verification) |
@@ -37,7 +37,6 @@ ReFSBees is a port/adaptation of [Zygo/bees](https://github.com/Zygo/bees) (Best
 - **Filesystem**: ReFS-formatted volume (4 KB or 64 KB cluster size)
 - **Runtime**: .NET 11.0+
 - **Privileges**: Administrator / elevated process (required for USN journal access and block cloning)
-- **Integrity Streams**: All files involved in deduplication must have matching Integrity Streams settings
 
 ## Building
 
@@ -45,11 +44,20 @@ ReFSBees is a port/adaptation of [Zygo/bees](https://github.com/Zygo/bees) (Best
 dotnet build
 ```
 
+The tests create and format a temporary VHDX and must be run as administrator, preferably in a virtual machine:
+
+```powershell
+dotnet run --project ReFSBees.Test
+```
+
 ## Usage
 
 ```powershell
 # Run with administrator privileges
 ReFSBees.exe --volume R: --hash-table-size 1GB
+
+# Scan once and exit, e.g. from a scheduled task
+ReFSBees.exe --volume R: --once
 ```
 
 ## Configuration
@@ -57,9 +65,12 @@ ReFSBees.exe --volume R: --hash-table-size 1GB
 | Option | Description | Default |
 |---|---|---|
 | `--volume` | ReFS volume drive letter or mount point | *(required)* |
-| `--hash-table-size` | Size of the in-memory hash table | `1GB` |
-| `--block-size` | Block size for hashing (must match cluster size) | Auto-detected |
+| `--hash-table-size` | Size of the hash table. Changing it starts a full scan | `1GB` |
+| `--min-dedup-size` | Skip matches that free less than this, unless they cover a whole file | `16KB` |
 | `--workers` | Number of worker threads | CPU count |
+| `--once` | Exit after the volume is scanned and the journal is drained | Off |
+
+The hash table and scan position are stored in `.refsbees` on the volume. Delete that directory to start over.
 
 ## Constraints & Limitations
 
@@ -67,8 +78,12 @@ ReFSBees.exe --volume R: --hash-table-size 1GB
 - **Cluster alignment** — Deduplicated regions must start and end on cluster boundaries.
 - **4 GB region limit** — A single block clone operation cannot exceed 4 GB.
 - **Same volume** — Source and destination files must reside on the same ReFS volume.
-- **Integrity Streams** — Both files must have the same Integrity Streams setting.
-- **Sparse files** — If the source file is sparse, the destination must also be sparse.
+- **Integrity Streams** — Only files with the same Integrity Streams setting are deduplicated against each other.
+- **Sparse files** — If the source file is sparse, the destination is made sparse as well.
+- **Files in use** — Files that are open for writing (or mapped writable) are skipped until they are closed. Programs that open a file for writing while it is being deduplicated wait until ReFSBees lets go of it, usually a few milliseconds, but occasionally seconds when the disk is busy or a virus scanner is active.
+- **Last cluster** — ReFS never shares a partly used last cluster, so files smaller than a cluster are not deduplicated.
+- **Reference limit** — ReFS allows about 8175 references per cluster. Further duplicates share a new copy.
+- **Main data stream only** — Alternate data streams, encrypted files, reparse points and offline files are skipped.
 - **No content verification by kernel** — Unlike btrfs `FILE_EXTENT_SAME`, the block clone ioctl does not verify data matches. ReFSBees must compare block contents in userspace before issuing the clone.
 
 ## License
