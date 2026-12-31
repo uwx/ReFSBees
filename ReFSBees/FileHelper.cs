@@ -51,15 +51,40 @@ public static class FileHelper
             throw new Win32Exception((int)error);
     }
 
-    /// <summary>Open a file or directory by ID for reading. Returns null if it is gone, in use or inaccessible.</summary>
-    public static SafeFileHandle? OpenById(SafeFileHandle volumeHandle, FILE_ID_128 fileId)
-        => OpenById(
-            volumeHandle, fileId, (uint)GENERIC_ACCESS_RIGHTS.GENERIC_READ,
-            FILE_SHARE_MODE.FILE_SHARE_READ | FILE_SHARE_MODE.FILE_SHARE_WRITE | FILE_SHARE_MODE.FILE_SHARE_DELETE);
-
     internal static SafeFileHandle? OpenById(
         SafeFileHandle volumeHandle, FILE_ID_128 fileId, uint access, FILE_SHARE_MODE share,
         FILE_FLAGS_AND_ATTRIBUTES flags = 0)
+        => OpenById(volumeHandle, fileId, access, share, flags, out _);
+
+    /// <summary>
+    /// Open a file or directory by ID for reading. If that fails, <paramref name="error"/> tells why;
+    /// it is ERROR_SUCCESS if the file does not exist anymore.
+    /// </summary>
+    public static SafeFileHandle? OpenById(SafeFileHandle volumeHandle, FILE_ID_128 fileId, out WIN32_ERROR error)
+    {
+        var handle = OpenById(
+            volumeHandle, fileId, (uint)GENERIC_ACCESS_RIGHTS.GENERIC_READ,
+            FILE_SHARE_MODE.FILE_SHARE_READ | FILE_SHARE_MODE.FILE_SHARE_WRITE | FILE_SHARE_MODE.FILE_SHARE_DELETE, 0, out error);
+        error = IgnoreMissing(error);
+        return handle;
+    }
+
+    /// <summary>Turns the errors for a file that does not exist anymore into ERROR_SUCCESS.</summary>
+    internal static WIN32_ERROR IgnoreMissing(WIN32_ERROR error)
+        => error is WIN32_ERROR.ERROR_FILE_NOT_FOUND or WIN32_ERROR.ERROR_PATH_NOT_FOUND
+            or WIN32_ERROR.ERROR_INVALID_PARAMETER or WIN32_ERROR.ERROR_DELETE_PENDING
+            or WIN32_ERROR.ERROR_ACCESS_DENIED // what ReFS returns for the ID of a deleted file
+            ? WIN32_ERROR.ERROR_SUCCESS
+            : error;
+
+    /// <summary>Whether an error means that the file is in use, so that trying again later may help.</summary>
+    public static bool IsTemporary(int error)
+        => (WIN32_ERROR)error is WIN32_ERROR.ERROR_SHARING_VIOLATION or WIN32_ERROR.ERROR_LOCK_VIOLATION
+            or WIN32_ERROR.ERROR_CANNOT_BREAK_OPLOCK or WIN32_ERROR.ERROR_OPLOCK_NOT_GRANTED;
+
+    internal static SafeFileHandle? OpenById(
+        SafeFileHandle volumeHandle, FILE_ID_128 fileId, uint access, FILE_SHARE_MODE share,
+        FILE_FLAGS_AND_ATTRIBUTES flags, out WIN32_ERROR error)
     {
         var descriptor = new FILE_ID_DESCRIPTOR
         {
@@ -71,6 +96,7 @@ public static class FileHelper
         var handle = OpenFileById(
             volumeHandle, in descriptor, access, share, null,
             flags | FILE_FLAGS_AND_ATTRIBUTES.FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAGS_AND_ATTRIBUTES.FILE_FLAG_OPEN_REPARSE_POINT);
+        error = handle.IsInvalid ? (WIN32_ERROR)Marshal.GetLastPInvokeError() : WIN32_ERROR.ERROR_SUCCESS;
         if (!handle.IsInvalid)
             return handle;
 
@@ -87,6 +113,21 @@ public static class FileHelper
             throw new Win32Exception();
 
         return info.FileId;
+    }
+
+    /// <summary>The path of an open file, relative to its volume, or a placeholder if it cannot be determined.</summary>
+    public static string GetPath(SafeFileHandle handle)
+    {
+        for (var size = 512; ;)
+        {
+            var buffer = new char[size];
+            var length = (int)GetFinalPathNameByHandle(handle, buffer, GETFINALPATHNAMEBYHANDLE_FLAGS.VOLUME_NAME_NONE);
+            if (length == 0)
+                return "(unknown path)";
+            if (length < size)
+                return new string(buffer, 0, length);
+            size = length + 1;
+        }
     }
 
     /// <summary>

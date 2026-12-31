@@ -17,11 +17,18 @@ public sealed class HashTable : IHashTable
 
     private const int LockStripes = 1024;
 
+    private readonly FileStream _file;
     private readonly MemoryMappedFile _mmf;
     private readonly MemoryMappedViewAccessor _view;
     private readonly SafeMemoryMappedViewHandle _viewHandle;
     private readonly ulong _bucketCount;
     private readonly Lock[] _locks;
+    private long _evictions;
+
+    /// <summary>How many entries have been dropped to make room since the table was opened.</summary>
+    public long Evictions => Interlocked.Read(ref _evictions);
+
+    public long Capacity => (long)_bucketCount * EntriesPerBucket;
 
     /// <summary>
     /// True if there was no usable table on disk, so nothing scanned before is remembered.
@@ -48,7 +55,9 @@ public sealed class HashTable : IHashTable
             fs.SetLength(tableSize);
         }
 
-        _mmf = MemoryMappedFile.CreateFromFile(filePath, FileMode.Open, null, tableSize, MemoryMappedFileAccess.ReadWrite);
+        _file = new FileStream(filePath, FileMode.Open, FileAccess.ReadWrite, FileShare.Read, bufferSize: 0);
+        _mmf = MemoryMappedFile.CreateFromFile(
+            _file, null, tableSize, MemoryMappedFileAccess.ReadWrite, HandleInheritability.None, leaveOpen: true);
         _view = _mmf.CreateViewAccessor(0, tableSize, MemoryMappedFileAccess.ReadWrite);
         _viewHandle = _view.SafeMemoryMappedViewHandle;
     }
@@ -69,11 +78,18 @@ public sealed class HashTable : IHashTable
         return -1;
     }
 
-    private static void InsertAtRandom(Span<HashEntry> bucket, HashEntry entry)
+    private void InsertAtRandom(Span<HashEntry> bucket, HashEntry entry)
     {
-        // Shift everything from the insertion point down by one; the tail falls off.
-        var position = Random.Shared.Next(bucket.Length);
-        bucket[position..^1].CopyTo(bucket[(position + 1)..]);
+        var last = bucket.IndexOf(default(HashEntry)); // use up free slots before dropping anything
+        if (last < 0)
+        {
+            last = bucket.Length - 1;
+            Interlocked.Increment(ref _evictions);
+        }
+
+        // Shift everything from the insertion point down by one, up to the free slot or the end.
+        var position = Random.Shared.Next(last + 1);
+        bucket[position..last].CopyTo(bucket[(position + 1)..]);
         bucket[position] = entry;
     }
 
@@ -126,12 +142,17 @@ public sealed class HashTable : IHashTable
         }
     }
 
-    public void Flush() => _view.Flush();
+    public void Flush()
+    {
+        _view.Flush();
+        _file.Flush(flushToDisk: true); // the state that is saved next relies on it
+    }
 
     public void Dispose()
     {
         _view.Flush();
         _view.Dispose();
         _mmf.Dispose();
+        _file.Dispose();
     }
 }

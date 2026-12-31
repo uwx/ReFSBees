@@ -12,6 +12,8 @@ public sealed class UsnScanner(IVolumeHandle volume) : IUsnScanner
     private const uint DataChangeReasons =
         USN_REASON_DATA_OVERWRITE | USN_REASON_DATA_EXTEND | USN_REASON_DATA_TRUNCATION | USN_REASON_FILE_CREATE;
 
+    private const FileAttributes NotFollowed = BlockHasher.SkippedAttributes & ~FileAttributes.Directory;
+
     // For volumes without a journal. If it wraps while the daemon is not running, the volume is scanned anew.
     private const ulong NewJournalSize = 64 * 1024 * 1024;
     private const ulong NewJournalAllocationDelta = 8 * 1024 * 1024;
@@ -61,10 +63,7 @@ public sealed class UsnScanner(IVolumeHandle volume) : IUsnScanner
         var input = new READ_USN_JOURNAL_DATA_V1
         {
             StartUsn = startUsn,
-            ReasonMask = DataChangeReasons,
-            // Files that are open for writing cannot be deduplicated. Their final record has all the reasons
-            // since they were opened.
-            ReturnOnlyOnClose = 1,
+            ReasonMask = DataChangeReasons | USN_REASON_RENAME_NEW_NAME,
             UsnJournalID = journalId,
             MinMajorVersion = 3, // the first with 128-bit file IDs
             MaxMajorVersion = 3,
@@ -84,15 +83,31 @@ public sealed class UsnScanner(IVolumeHandle volume) : IUsnScanner
             }
 
             var files = new HashSet<FILE_ID_128>();
+            var movedFiles = new HashSet<FILE_ID_128>();
+            var movedDirectories = new HashSet<FILE_ID_128>();
             for (var offset = (uint)sizeof(long); offset < bytesReturned;)
             {
                 var record = (USN_RECORD_V3*)(buffer + offset);
-                if (((FileAttributes)record->FileAttributes & BlockHasher.SkippedAttributes) == 0
-                    && record->ParentFileReferenceNumber != volume.StateDirectoryId)
-                    files.Add(record->FileReferenceNumber);
                 offset += record->RecordLength;
+
+                var attributes = (FileAttributes)record->FileAttributes;
+                if ((attributes & NotFollowed) != 0 || record->ParentFileReferenceNumber == volume.StateDirectoryId)
+                    continue;
+
+                var moved = (record->Reason & USN_REASON_RENAME_NEW_NAME) != 0;
+                if ((attributes & FileAttributes.Directory) != 0)
+                {
+                    if (moved && record->FileReferenceNumber != volume.StateDirectoryId)
+                        movedDirectories.Add(record->FileReferenceNumber);
+                }
+                // Files that are open for writing cannot be deduplicated. Their final record has all the reasons
+                // since they were opened.
+                else if ((record->Reason & DataChangeReasons) != 0 && (record->Reason & USN_REASON_CLOSE) != 0)
+                    files.Add(record->FileReferenceNumber);
+                else if (moved)
+                    movedFiles.Add(record->FileReferenceNumber);
             }
-            return new JournalChanges(files, *(long*)buffer);
+            return new JournalChanges(files, movedFiles, movedDirectories, *(long*)buffer);
         }
     }
 }

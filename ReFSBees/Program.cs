@@ -34,6 +34,12 @@ try
     daemon.Run(shutdown.Token);
     return 0;
 }
+catch (CorruptionException ex)
+{
+    Console.Error.WriteLine($"DATA CORRUPTION: {ex.Message}");
+    Console.Error.WriteLine("Stopped to prevent further damage. Restore the file from a backup and check the disk before running ReFSBees again.");
+    return 3;
+}
 catch (Exception ex) when (ex is Win32Exception or IOException or UnauthorizedAccessException or NotSupportedException)
 {
     Console.Error.WriteLine($"Error: {ex.Message}");

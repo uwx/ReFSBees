@@ -15,6 +15,7 @@ public sealed class VolumeHandle : IVolumeHandle
     public FILE_ID_128 StateDirectoryId { get; }
 
     /// <param name="volume">Drive letter ("R", "R:", "R:\") or mount point directory.</param>
+    /// <param name="stateDirectory">Where to keep state instead of on the volume.</param>
     /// <exception cref="Win32Exception">The volume cannot be opened.</exception>
     /// <exception cref="NotSupportedException">The volume does not support block cloning.</exception>
     public VolumeHandle(string volume, string? stateDirectory = null)
@@ -40,10 +41,14 @@ public sealed class VolumeHandle : IVolumeHandle
 
         try
         {
-            StateDirectory = stateDirectory ?? Path.Combine(RootPath, ".refsbees");
+            var ownDirectory = Path.Combine(RootPath, ".refsbees");
+            StateDirectory = stateDirectory ?? ownDirectory;
             Directory.CreateDirectory(StateDirectory);
-            using var directory = OpenDirectory(StateDirectory);
-            StateDirectoryId = FileHelper.GetFileId(directory);
+            if (Directory.Exists(ownDirectory))
+            {
+                using var directory = OpenDirectory(ownDirectory);
+                StateDirectoryId = FileHelper.GetFileId(directory);
+            }
         }
         catch
         {

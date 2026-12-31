@@ -17,10 +17,10 @@ public interface IVolumeHandle : IDisposable
     /// <summary>The raw SafeFileHandle for DeviceIoControl calls.</summary>
     SafeFileHandle Handle { get; }
 
-    /// <summary>Path to the .refsbees state directory on this volume.</summary>
+    /// <summary>Where state is kept, normally the .refsbees directory on this volume.</summary>
     string StateDirectory { get; }
 
-    /// <summary>File ID of <see cref="StateDirectory"/>, whose files are never scanned.</summary>
+    /// <summary>File ID of the .refsbees directory on this volume, whose files are never scanned. Empty if there is none.</summary>
     FILE_ID_128 StateDirectoryId { get; }
 }
 
@@ -33,7 +33,7 @@ public interface IUsnScanner
     (ulong JournalId, long FirstUsn, long NextUsn) QueryJournal();
 
     /// <summary>
-    /// Read the next batch of files whose data changed and that have since been closed.
+    /// Read the next batch of files whose data changed and that have since been closed, and of what was moved.
     /// Returns null if the journal no longer holds the records from <paramref name="startUsn"/> on.
     /// </summary>
     JournalChanges? ReadChanges(ulong journalId, long startUsn);
@@ -68,9 +68,9 @@ public interface IHashTable : IDisposable
 /// </summary>
 /// <param name="existing">The known block.</param>
 /// <param name="candidate">The block just read.</param>
-/// <param name="candidateHandle">Open handle to the candidate's file.</param>
+/// <param name="candidateFile">The candidate's file.</param>
 /// <returns>The offset in the candidate's file at which to continue.</returns>
-public delegate long DuplicateHandler(HashEntry existing, HashEntry candidate, SafeFileHandle candidateHandle);
+public delegate long DuplicateHandler(HashEntry existing, HashEntry candidate, SharedFile candidateFile);
 
 /// <summary>
 /// Reads file blocks and computes xxHash64 hashes.
@@ -79,8 +79,9 @@ public interface IBlockHasher
 {
     /// <summary>
     /// Hash the allocated blocks of a file, adding unknown ones to the hash table and
-    /// reporting known ones to <paramref name="onDuplicate"/>.
+    /// reporting known ones to <paramref name="onDuplicate"/>. Does nothing if the file does not exist anymore.
     /// </summary>
+    /// <exception cref="System.ComponentModel.Win32Exception">The file cannot be opened.</exception>
     void HashFile(FILE_ID_128 fileId, DuplicateHandler onDuplicate, CancellationToken cancellationToken = default);
 }
 
@@ -93,8 +94,9 @@ public interface IDuplicateResolver
     /// Verify that two blocks are byte-identical and extend the match region.
     /// Returns null if the existing entry is unusable: its file is gone or its content differs.
     /// </summary>
+    /// <exception cref="System.ComponentModel.Win32Exception">The existing entry's file is in use.</exception>
     /// <param name="floor">Offset in the candidate's file below which the match is not extended.</param>
-    DedupRequest? Resolve(HashEntry existing, HashEntry candidate, SafeFileHandle candidateHandle, long floor = 0);
+    DedupRequest? Resolve(HashEntry existing, HashEntry candidate, SharedFile candidateFile, long floor = 0);
 }
 
 /// <summary>
@@ -103,7 +105,8 @@ public interface IDuplicateResolver
 public interface IDedupAgent
 {
     /// <summary>Verify the request's content again, with writers excluded, and clone it.</summary>
-    DedupOutcome Deduplicate(DedupRequest request);
+    /// <param name="destReader">Another handle to the destination, if there is one.</param>
+    DedupOutcome Deduplicate(DedupRequest request, SharedFile? destReader = null);
 
     /// <summary>Statistics: bytes of files redirected to shared clusters or turned into holes.</summary>
     long BytesDeduplicated { get; }

@@ -181,7 +181,7 @@ Hash Table File
 
 Each bucket operates as an independent LRU list, following the same algorithm as bees:
 
-1. **Insertion**: New entries are inserted at a **random position** within the bucket. The entry at position 127 (tail) is evicted. Entries between the insertion point and the tail shift down by one.
+1. **Insertion**: New entries are inserted at a **random position** among the used entries of the bucket, and the ones after it shift down by one. Only when the bucket is full, the entry at position 127 (tail) is evicted. Evictions are counted, and if there are many, a larger table is recommended after the scan.
 2. **Promotion**: When an entry produces a confirmed dedupe match, it is moved to position 0 (head). This pins "useful" hashes near the front.
 3. **Replacement**: The first block with a given hash keeps its entry, so that all duplicates share the same clusters. If the entry turns out to be unusable (file deleted, content changed, reference limit reached), the block that was compared with it takes its place.
 
@@ -189,21 +189,21 @@ Buckets are guarded by striped locks. The bucket of a hash depends on the table 
 
 ### Sizing Guidelines
 
-Following the bees heuristic, scaled for 32-byte entries:
+Every unique cluster takes one entry of 32 bytes:
 
-| Hash Table Size | Entries | Unique Data Coverage (approx.) |
-|---|---|---|
-| 128 MB | 4 M | ~16 TB |
-| 256 MB | 8 M | ~32 TB |
-| 1 GB | 32 M | ~128 TB |
+| Hash Table Size | Entries | Unique data, 4 KB clusters | Unique data, 64 KB clusters |
+|---|---|---|---|
+| 128 MB | 4 M | 16 GB | 256 GB |
+| 1 GB | 32 M | 128 GB | 2 TB |
+| 8 GB | 256 M | 1 TB | 16 TB |
 
-The "coverage" is an estimate — the actual hit rate depends on the duplication distance in the workload, not the total volume size.
+A smaller table still finds duplicates that are close to each other in the scan, and long ones, as a single remembered block is enough to find a whole match.
 
 ---
 
 ## Scan Strategy
 
-### Initial Scan
+### Full Scan
 
 `FSCTL_ENUM_USN_DATA` fails with `ERROR_INVALID_FUNCTION` on ReFS (verified on version 3.14), so on the first run (no saved state), the volume is enumerated by walking the directory tree depth-first. Directories are opened by file ID, which avoids path length limits. Reparse points are not followed.
 
@@ -219,6 +219,14 @@ until stack is empty:
 
 The journal position is taken *before* the walk, and changes are processed between batches. Changes made during the scan are not lost, and the journal does not wrap during a long scan.
 
+The walk alone would miss what is moved from a directory it has yet to visit to one it has already visited. So while the scan is running, renamed files are processed, and renamed directories are walked (again). The scan is only complete once the journal has been read up to where it ended when the walk was finished.
+
+The scan is repeated every 30 days (`--rescan-days`) to find duplicates of blocks that were evicted from the hash table, and files that were in use for too long.
+
+### Retries
+
+Files that are in use when they are hashed or cloned, and directories that cannot be listed, are tried again after 2 seconds, 1 minute, 10 minutes, 1 hour, 6 hours and 24 hours. After that, they have to wait until they change or for the next full scan. The list is part of the saved state.
+
 ### Incremental Scan
 
 ```
@@ -226,13 +234,13 @@ loop:
     query the journal; if its ID changed or state.LastUsn < FirstUsn: start a full scan
     DeviceIoControl(hVolume, FSCTL_READ_USN_JOURNAL, &readData, ..., outBuf, ...)
     for each USN_RECORD_V3 in outBuf:
-        enqueue FileReferenceNumber, unless its parent is .refsbees
+        enqueue FileReferenceNumber if the file was closed, unless its parent is .refsbees
     process the files
     state.LastUsn = next USN from output
     if there was nothing to read: wait 2 seconds
 ```
 
-`ReturnOnlyOnClose` is set: files that are open for writing cannot be deduplicated, and the record written when they are closed has all the reasons accumulated since they were opened.
+Only records with `USN_REASON_CLOSE` count: files that are open for writing cannot be deduplicated, and the record written when they are closed has all the reasons accumulated since they were opened. Renames count at once.
 
 Cloning writes journal records itself, so every deduplicated file is processed once more. Its regions are then found to be shared already without comparing them, and the process settles.
 
@@ -246,7 +254,7 @@ Only records with data-affecting reasons are processed:
 | `USN_REASON_DATA_EXTEND` | Yes |
 | `USN_REASON_DATA_TRUNCATION` | Yes |
 | `USN_REASON_FILE_CREATE` | Yes |
-| `USN_REASON_RENAME_NEW_NAME` | No (data unchanged) |
+| `USN_REASON_RENAME_NEW_NAME` | During a full scan (data unchanged) |
 | `USN_REASON_SECURITY_CHANGE` | No |
 | `USN_REASON_BASIC_INFO_CHANGE` | No |
 
@@ -357,11 +365,24 @@ An open that conflicts with ours breaks the oplock and waits until we close the 
 
 - The guard is needed because opening the data handle can take long: virus scanners read the file before the open returns. Others are locked out by then, but there is no handle to request an oplock on yet.
 - The data handle needs an oplock of its own because our writes break the guard's.
+- Files that are only being read for hashing or matching are opened the same way, but share everything. Their oplock keeps programs waiting that want the file for themselves. Changes through other handles, such as our own clones, take it away, so it is renewed.
+- When ReFSBees is killed, Windows may drop the oplocks before it closes the files. Someone who is waiting at that moment gets a sharing violation.
 - The data handle is opened by `NtCreateFile` with `FILE_OPEN_REQUIRING_OPLOCK`. If someone has the file open for writing, `OpenFileById` would wait for our own guard forever, and it ignores `FILE_FLAG_OPEN_REQUIRING_OPLOCK`.
 
 Byte-range locks (`LockFileEx`) are not sufficient: writes through mapped views ignore them. A view written to between the comparison and the clone silently loses the write (verified on ReFS 3.14). They also block readers.
 
 Requests are executed one at a time, or workers could lock each other out.
+
+### Durability
+
+`FSCTL_DUPLICATE_EXTENTS_TO_FILE` makes the source's data durable by itself. This matters because the destination may have been flushed already, while the source's data may only exist in memory. Verified on ReFS 3.14 by cutting the power of a virtual machine: unflushed files were lost, but no file that was flushed and then cloned from an unflushed one. Hence ReFSBees does not flush the source, which would require opening it for writing and thus shut out readers.
+
+### Safety Nets
+
+- **Holes**: Before a range is deallocated because the other file has a hole there, it is checked to contain only zeros.
+- **`--verify`**: A checksum of the destination is taken while it is compared. After cloning, it is read back without the cache. On a mismatch, ReFSBees stops with exit code 3.
+- **`--log`**: Every clone and deallocation is logged before it is made, and not made if that fails.
+- **`--dry-run`**: Goes through the same steps up to the comparison, but opens files only for reading, does not touch the journal, and keeps its hash table in a temporary directory. As nothing gets shared, matches that overlap may be counted more than once.
 
 ### No File Modification
 
@@ -386,8 +407,9 @@ ReFSBees persists two pieces of state:
 2. **Scan cursor file** (`refsbees-state.json`) — contains:
    - USN Journal ID (to detect journal recreation)
    - Last processed USN
-   - Initial scan completion flag
-   - IDs of the directories the initial scan has yet to visit
+   - Whether the last full scan was completed, and when
+   - IDs of the directories the scan has yet to visit
+   - Files and directories to try again, and when
 
 ### Recovery Behavior
 
@@ -395,7 +417,7 @@ ReFSBees persists two pieces of state:
 |---|---|
 | Clean shutdown | Resume from saved USN position |
 | Crash during scanning | Resume from the last checkpoint (every minute); some files may be re-scanned (idempotent) |
-| Crash during dedup | No harm — the clone ioctl is atomic. Either it completed or it didn't. |
+| Crash or power loss during dedup | No harm — both files have the same content, so it does not matter how far the clone got. |
 | Journal ID changed or journal wrapped | Full re-scan triggered |
 | Hash table file missing or of another size | Full re-scan with empty table (all blocks are new) |
 | State file missing or corrupt | Full re-scan triggered |
@@ -406,7 +428,7 @@ ReFSBees persists two pieces of state:
 
 ### FILE_ID_128 Stability
 
-ReFS 128-bit file IDs are stable across renames but may be recycled after deletion. A stored file ID that has been deleted and recycled will open a different file. The content comparison step before cloning prevents this from causing data corruption — the blocks won't match, so the clone will be skipped.
+ReFS 128-bit file IDs are stable across renames but may be recycled after deletion. Opening the ID of a deleted file fails with `ERROR_ACCESS_DENIED`. A stored file ID that has been deleted and recycled will open a different file. The content comparison step before cloning prevents this from causing data corruption — the blocks won't match, so the clone will be skipped.
 
 ### Block Clone Restrictions
 

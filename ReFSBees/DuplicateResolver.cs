@@ -1,5 +1,5 @@
 using System.Buffers;
-using Microsoft.Win32.SafeHandles;
+using System.ComponentModel;
 
 namespace ReFSBees;
 
@@ -14,12 +14,16 @@ public sealed class DuplicateResolver(IVolumeHandle volume) : IDuplicateResolver
     private const int MinCompareSize = 64 * 1024;
     private const int MaxCompareSize = 1024 * 1024;
 
-    public DedupRequest? Resolve(HashEntry existing, HashEntry candidate, SafeFileHandle candidateHandle, long floor = 0)
+    public DedupRequest? Resolve(HashEntry existing, HashEntry candidate, SharedFile candidateFile, long floor = 0)
     {
         var clusterSize = volume.ClusterSize;
-        using var existingHandle = FileHelper.OpenById(volume.Handle, existing.FileId);
-        if (existingHandle is null)
+        var candidateHandle = candidateFile.Handle;
+        using var existingFile = SharedFile.Open(volume.Handle, existing.FileId, out var error);
+        if (FileHelper.IsTemporary((int)error))
+            throw new Win32Exception((int)error); // try again later rather than forget the block
+        if (existingFile is null)
             return null;
+        var existingHandle = existingFile.Handle;
 
         var existingEnd = RandomAccess.GetLength(existingHandle) / clusterSize * clusterSize;
         var candidateEnd = RandomAccess.GetLength(candidateHandle) / clusterSize * clusterSize;
@@ -47,6 +51,7 @@ public sealed class DuplicateResolver(IVolumeHandle volume) : IDuplicateResolver
             var forward = 0L;
             for (var size = MinCompareSize; forward < maxForward; size = Math.Min(size * 2, MaxCompareSize))
             {
+                existingFile.ThrowIfWanted();
                 var chunkSize = (int)Math.Min(size, maxForward - forward);
                 var a = buffer1.AsSpan(0, chunkSize);
                 var b = buffer2.AsSpan(0, chunkSize);
@@ -67,6 +72,7 @@ public sealed class DuplicateResolver(IVolumeHandle volume) : IDuplicateResolver
             var maxBackward = Math.Min(maxLength - forward, Math.Min(existing.Offset, candidate.Offset - floor));
             for (var size = MinCompareSize; backward < maxBackward; size = Math.Min(size * 2, MaxCompareSize))
             {
+                existingFile.ThrowIfWanted();
                 var chunkSize = (int)Math.Min(size, maxBackward - backward);
                 var a = buffer1.AsSpan(0, chunkSize);
                 var b = buffer2.AsSpan(0, chunkSize);

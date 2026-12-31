@@ -1,5 +1,7 @@
 using System.Buffers;
+using System.ComponentModel;
 using System.IO.Hashing;
+using Windows.Win32.Foundation;
 using Windows.Win32.Storage.FileSystem;
 
 namespace ReFSBees;
@@ -18,8 +20,13 @@ public sealed class BlockHasher(IVolumeHandle volume, IHashTable hashTable) : IB
 
     public void HashFile(FILE_ID_128 fileId, DuplicateHandler onDuplicate, CancellationToken cancellationToken = default)
     {
-        using var handle = FileHelper.OpenById(volume.Handle, fileId);
-        if (handle is null || (File.GetAttributes(handle) & SkippedAttributes) != 0)
+        using var file = SharedFile.Open(volume.Handle, fileId, out var error);
+        if (error != WIN32_ERROR.ERROR_SUCCESS)
+            throw new Win32Exception((int)error);
+        if (file is null)
+            return;
+        var handle = file.Handle;
+        if ((File.GetAttributes(handle) & SkippedAttributes) != 0)
             return;
 
         // ReFS never shares a partly used last cluster: cloning one gives the target a private copy.
@@ -41,6 +48,7 @@ public sealed class BlockHasher(IVolumeHandle volume, IHashTable hashTable) : IB
                 while (offset < range.End)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
+                    file.ThrowIfWanted();
 
                     var chunk = buffer.AsSpan(0, (int)Math.Min(ReadSize, range.End - offset));
                     if (!FileHelper.ReadExactly(handle, chunk, offset))
@@ -60,7 +68,7 @@ public sealed class BlockHasher(IVolumeHandle volume, IHashTable hashTable) : IB
                             var existing = hashTable.LookupOrInsert(candidate);
                             if (!existing.IsEmpty && existing != candidate)
                             {
-                                resumeAt = onDuplicate(existing, candidate, handle);
+                                resumeAt = onDuplicate(existing, candidate, file);
                                 next = Math.Max(next, resumeAt);
                             }
                         }

@@ -29,6 +29,40 @@ public class OptionsTests
 }
 
 [TestFixture]
+public class RetryListTests
+{
+    [Test]
+    public void Failures_BackOffAndGiveUp_UnlessTheFileChanges()
+    {
+        var now = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        var id = new FILE_ID_128(1, 2);
+        var list = new RetryList();
+        list.Failed(id, isDirectory: false, isRetry: false, now);
+        Assert.That(list.HasNew, Is.True);
+
+        var previous = TimeSpan.Zero;
+        var attempts = 0;
+        while (list.Count > 0)
+        {
+            list = new RetryList(list.Save()); // must survive this
+            var due = list.Save()[0].Due;
+            Assert.That(due - now, Is.GreaterThan(previous));
+            Assert.That(list.Due(due.AddTicks(-1)).Files, Is.Empty);
+            Assert.That(list.Due(due).Files, Is.EqualTo(new[] { id }));
+            previous = due - now;
+            list.Failed(id, isDirectory: false, isRetry: true, now = due);
+            attempts++;
+        }
+        Assert.That(attempts, Is.InRange(3, 20));
+
+        list.Failed(id, isDirectory: false, isRetry: false, now);
+        list.Failed(id, isDirectory: false, isRetry: true, now);
+        list.Failed(id, isDirectory: false, isRetry: false, now);
+        Assert.That(list.HasNew, Is.True, "a change starts over");
+    }
+}
+
+[TestFixture]
 public class RangesTests
 {
     [Test]
@@ -56,10 +90,11 @@ public class RangesTests
 }
 
 /// <summary>Tests against a real ReFS volume on a temporary VHDX. Requires elevation.</summary>
-[TestFixture]
-public class VolumeTests
+[TestFixture(4096)]
+[TestFixture(65536)]
+public class VolumeTests(int clusterSize)
 {
-    private const int Cluster = 4096;
+    private readonly int Cluster = clusterSize;
 
     private ReFsVolume _volume = null!;
     private VolumeHandle _handle = null!;
@@ -69,7 +104,7 @@ public class VolumeTests
     public void OneTimeSetUp()
     {
         Privileges.EnableBackupAndRestore();
-        _volume = ReFsVolume.Create(2UL * 1024 * 1024 * 1024, Cluster);
+        _volume = ReFsVolume.Create((clusterSize == 4096 ? 2UL : 6UL) * 1024 * 1024 * 1024, (uint)Cluster);
     }
 
     [OneTimeTearDown]
@@ -122,7 +157,7 @@ public class VolumeTests
     }
 
     /// <summary>The LCN of every whole cluster of a file; -1 for holes.</summary>
-    private static long[] ClustersOf(string path)
+    private long[] ClustersOf(string path)
     {
         using var handle = OpenShared(path, FileAccess.ReadWrite);
         RandomAccess.FlushToDisk(handle);
@@ -136,7 +171,7 @@ public class VolumeTests
         return clusters;
     }
 
-    private static void PunchHole(string path, int firstCluster, int count)
+    private void PunchHole(string path, int firstCluster, int count)
     {
         using var handle = OpenShared(path, FileAccess.ReadWrite);
         FileHelper.SetSparse(handle);
@@ -148,7 +183,7 @@ public class VolumeTests
     private DedupAgent Process(long minDedupSize, params string[] paths)
     {
         using var table = new HashTable(Path.Combine(_handle.StateDirectory, "test-table.dat"), 1024 * 1024);
-        var agent = new DedupAgent(_handle, minDedupSize);
+        var agent = new DedupAgent(_handle, minDedupSize, verify: true);
         var processor = new FileProcessor(
             _handle, table, new BlockHasher(_handle, table), new DuplicateResolver(_handle), agent);
         foreach (var path in paths)
@@ -163,7 +198,7 @@ public class VolumeTests
     {
         using var daemon = new Daemon(new Options
         {
-            Volume = _volume.DriveLetter, HashTableSize = 4 * 1024 * 1024, Workers = workers, Once = true,
+            Volume = _volume.DriveLetter, HashTableSize = 4 * 1024 * 1024, Workers = workers, Once = true, Verify = true,
         });
         daemon.Run(CancellationToken.None);
         return daemon.FilesProcessed;
@@ -249,6 +284,15 @@ public class VolumeTests
     }
 
     [Test]
+    public void HashTable_CountsEvictions()
+    {
+        using var table = OpenTable();
+        for (var i = 0; i < 3 * HashTable.EntriesPerBucket; i++)
+            table.LookupOrInsert(new HashEntry((ulong)i + 1, new FILE_ID_128(1, 1), 0));
+        Assert.That(table.Evictions, Is.EqualTo(2 * HashTable.EntriesPerBucket), "none before the bucket is full");
+    }
+
+    [Test]
     public void HashTable_ConcurrentUse_KeepsBucketsConsistent()
     {
         using var table = OpenTable(2);
@@ -278,7 +322,7 @@ public class VolumeTests
         {
             Assert.That(loaded.JournalId, Is.EqualTo(ulong.MaxValue));
             Assert.That(loaded.LastUsn, Is.EqualTo(99999));
-            Assert.That(loaded.InitialScanComplete, Is.False);
+            Assert.That(loaded.ScanComplete, Is.False);
             Assert.That(loaded.PendingDirectories, Is.EqualTo(new[] { "a", "b" }));
         }
     }
@@ -334,7 +378,7 @@ public class VolumeTests
         var walker = new DirectoryWalker(_handle);
         while (!walker.IsComplete)
         {
-            found.AddRange(walker.NextBatch(1));
+            found.AddRange(walker.NextBatch(1, []));
             walker = new DirectoryWalker(_handle, walker.SavePending());
         }
 
@@ -448,7 +492,7 @@ public class VolumeTests
     [Test]
     public void RepeatedBlock_BeyondReferenceLimit_KeepsContent()
     {
-        const int count = 20_000; // ReFS allows about 8175 references per cluster
+        const int count = 9_000; // ReFS allows about 8175 references per cluster
         var block = RandomBytes(Cluster);
         var data = new byte[count * Cluster];
         for (var i = 0; i < count; i++)
@@ -499,6 +543,24 @@ public class VolumeTests
         }
     }
 
+    [Test]
+    public void DeletedSource_IsReplaced()
+    {
+        var data = RandomBytes(4 * Cluster);
+        var (a, b, c) = (Create("a", data), Create("b", data), Create("c", data));
+        using var table = new HashTable(Path.Combine(_handle.StateDirectory, "deleted.dat"), 1024 * 1024);
+        var processor = new FileProcessor(
+            _handle, table, new BlockHasher(_handle, table), new DuplicateResolver(_handle), new DedupAgent(_handle));
+        processor.Process(IdOf(a));
+        var id = IdOf(a);
+        File.Delete(a);
+
+        Assert.That(processor.Process(id), Is.True, "nothing to try again");
+        Assert.That(processor.Process(IdOf(b)), Is.True);
+        Assert.That(processor.Process(IdOf(c)), Is.True);
+        Assert.That(ClustersOf(c), Is.EqualTo(ClustersOf(b)));
+    }
+
     [TestCase(false)]
     [TestCase(true)]
     public void HoleInOneFile_BecomesHoleInBoth(bool holeInFirst)
@@ -534,6 +596,25 @@ public class VolumeTests
     }
 
     [Test]
+    public void IntegrityStreamsOnBothFiles_AreDeduplicated()
+    {
+        var data = RandomBytes(40 * Cluster);
+        var directory = Directory.CreateDirectory(Path.Combine(_dir, "integrity")).FullName;
+        RunTool("powershell.exe", $"-NoProfile -Command Set-FileIntegrity -FileName '{directory}' -Enable $true");
+        var a = Create(@"integrity\a", data);
+        var b = Create(@"integrity\b", data);
+        using (var handle = OpenShared(b))
+            Assert.That(FileHelper.GetChecksumAlgorithm(handle), Is.Not.Zero);
+
+        Process(a, b);
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(ClustersOf(b), Is.EqualTo(ClustersOf(a)));
+            Assert.That(File.ReadAllBytes(b), Is.EqualTo(data));
+        }
+    }
+
+    [Test]
     public void SmallMatch_IsSkippedUnlessItIsTheWholeFile()
     {
         var common = RandomBytes(2 * Cluster);
@@ -541,7 +622,7 @@ public class VolumeTests
         var part = Create("part", [.. common, .. RandomBytes(4 * Cluster)]);
         var whole = Create("whole", common);
 
-        Process(16 * 1024, a, part, whole);
+        Process(4 * Cluster, a, part, whole);
         using (Assert.EnterMultipleScope())
         {
             Assert.That(ClustersOf(part).Intersect(ClustersOf(a)), Is.Empty);
@@ -605,6 +686,28 @@ public class VolumeTests
     }
 
     [Test]
+    public void SharedFile_KeepsExclusiveOpenWaiting_EvenAfterChanges()
+    {
+        var path = Create("a", RandomBytes(4 * Cluster));
+        Task<FileStream> opener;
+        using (var file = SharedFile.Open(_handle.Handle, IdOf(path), out _)!)
+        {
+            for (var i = 0; i < 3; i++) // each takes the oplock away
+            {
+                using (var writer = OpenShared(path, FileAccess.ReadWrite))
+                    RandomAccess.Write(writer, RandomBytes(100), 0);
+                Assert.That(file.IsWanted, Is.False);
+            }
+
+            opener = Task.Run(() => new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None));
+            Assert.That(() => file.IsWanted, Is.True.After(5000, 10));
+            Assert.That(opener.Wait(300), Is.False);
+        }
+        Assert.That(opener.Wait(5000), Is.True);
+        opener.Result.Dispose();
+    }
+
+    [Test]
     public void ExclusiveFile_OwnOperationsDoNotBreakOplock()
     {
         var data = RandomBytes(8 * Cluster);
@@ -639,7 +742,7 @@ public class VolumeTests
         var (idA, idB) = (IdOf(a), IdOf(b));
         var target = writeToSource ? a : b;
         var expected = (byte[])data.Clone();
-        var agent = new DedupAgent(_handle);
+        var agent = new DedupAgent(_handle, verify: true);
 
         var outcomes = new Dictionary<DedupOutcome, int>();
         var latencies = new List<double>();
@@ -742,6 +845,182 @@ public class VolumeTests
     }
 
     [Test]
+    public void Daemon_VolumeFull_KeepsContentAndFreesSpace()
+    {
+        RunDaemon(); // creates its files
+        var data = RandomBytes(64 * 1024 * 1024);
+        var a = Create("a", data);
+        var b = Create("b", data);
+        using (var filler = File.Create(Path.Combine(_dir, "filler")))
+        {
+            var chunk = RandomBytes(1024 * 1024);
+            try
+            {
+                for (var i = 0; ; i++)
+                {
+                    BitConverter.TryWriteBytes(chunk, i);
+                    filler.Write(chunk);
+                    filler.Flush(flushToDisk: true);
+                }
+            }
+            catch (IOException)
+            {
+                // full
+            }
+        }
+
+        RunDaemon();
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(File.ReadAllBytes(a).AsSpan().SequenceEqual(data), Is.True);
+            Assert.That(File.ReadAllBytes(b).AsSpan().SequenceEqual(data), Is.True);
+            Assert.That(ClustersOf(b), Is.EqualTo(ClustersOf(a)));
+        }
+    }
+
+    private void ChangeState(Action<ScanState> change)
+    {
+        var store = new StateStore(_handle.StateDirectory);
+        var state = store.Load();
+        change(state);
+        store.Save(state);
+    }
+
+    [TestCase(true)]
+    [TestCase(false)]
+    public void Daemon_MovedDuringScan_IsNotMissed(bool moveDirectory)
+    {
+        RunDaemon(); // for the hash table and the journal
+        var data = RandomBytes(16 * Cluster);
+        var a = Create(@"old\sub\a", data);
+        var b = Create(@"old\sub\deeper\b", data);
+        var (id, _, usn) = new UsnScanner(_handle).QueryJournal();
+
+        // Moved to a directory that has been visited, while the only one left does not contain it anymore.
+        var other = Directory.CreateDirectory(Path.Combine(_dir, "other")).FullName;
+        if (moveDirectory)
+        {
+            Directory.Move(Path.Combine(_dir, @"old\sub"), Path.Combine(_dir, "new"));
+            (a, b) = (Path.Combine(_dir, @"new\a"), Path.Combine(_dir, @"new\deeper\b"));
+        }
+        else
+        {
+            File.Move(a, a = Path.Combine(_dir, "a"));
+            File.Move(b, b = Path.Combine(_dir, "b"));
+        }
+        ChangeState(state =>
+        {
+            (state.JournalId, state.LastUsn, state.ScanComplete) = (id, usn, false);
+            state.PendingDirectories = [IdOfDirectory(other).ToString()];
+        });
+
+        RunDaemon();
+        Assert.That(ClustersOf(b), Is.EqualTo(ClustersOf(a)));
+    }
+
+    private static FILE_ID_128 IdOfDirectory(string path)
+    {
+        using var handle = LockDirectory(path, FILE_SHARE_MODE.FILE_SHARE_READ | FILE_SHARE_MODE.FILE_SHARE_WRITE | FILE_SHARE_MODE.FILE_SHARE_DELETE);
+        return FileHelper.GetFileId(handle);
+    }
+
+    private static SafeFileHandle LockDirectory(string path, FILE_SHARE_MODE share)
+    {
+        var handle = Windows.Win32.PInvoke.CreateFile(
+            path, 0x80000000, share, null, FILE_CREATION_DISPOSITION.OPEN_EXISTING,
+            FILE_FLAGS_AND_ATTRIBUTES.FILE_FLAG_BACKUP_SEMANTICS);
+        Assert.That(handle.IsInvalid, Is.False);
+        return handle;
+    }
+
+    [TestCase(true)]
+    [TestCase(false)]
+    public void Daemon_LockedDuringWholeRun_IsRetriedByLaterRun(bool lockDirectory)
+    {
+        var data = RandomBytes(16 * Cluster);
+        var a = Create("a", data);
+        var b = Create(@"x\y\b", data);
+
+        using (lockDirectory
+                   ? LockDirectory(Path.Combine(_dir, "x"), 0)
+                   : File.OpenHandle(b, FileMode.Open, FileAccess.Read, FileShare.None))
+            RunDaemon();
+        Assert.That(ClustersOf(b), Is.Not.EqualTo(ClustersOf(a)));
+
+        // ClustersOf writes nothing, so only the saved list can bring the file up again.
+        ChangeState(static state => state.Retries = state.Retries!.Select(static r => r with { Due = DateTime.UtcNow }).ToList());
+        RunDaemon();
+        Assert.That(ClustersOf(b), Is.EqualTo(ClustersOf(a)));
+        ChangeState(static state => Assert.That(state.Retries, Is.Empty));
+    }
+
+    [Test]
+    public void Daemon_LastScanLongAgo_ScansAgain()
+    {
+        Create("a", RandomBytes(16 * Cluster));
+        RunDaemon();
+        RunDaemon();
+        Assert.That(RunDaemon(), Is.Zero);
+
+        ChangeState(static state => state.LastScan = DateTime.UtcNow.AddDays(-31));
+        Assert.That(RunDaemon(), Is.Positive);
+        Assert.That(RunDaemon(), Is.Zero);
+    }
+
+    [Test]
+    public void Daemon_DryRun_ReportsButChangesNothing()
+    {
+        var data = RandomBytes(16 * Cluster);
+        var a = Create("a", data);
+        var b = Create("b", data);
+        var before = (a: ClustersOf(a), b: ClustersOf(b));
+        _handle.Dispose();
+        Directory.Delete(Path.Combine(_volume.RootPath, ".refsbees"), recursive: true);
+        var log = Path.GetTempFileName();
+
+        using (var daemon = new Daemon(new Options { Volume = _volume.DriveLetter, HashTableSize = 4 << 20, DryRun = true, LogFile = log }))
+        {
+            daemon.Run(CancellationToken.None);
+            Assert.That(daemon.BytesDeduplicated, Is.EqualTo(data.Length));
+        }
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That((ClustersOf(a), ClustersOf(b)), Is.EqualTo((before.a, before.b)));
+            Assert.That(Directory.Exists(Path.Combine(_volume.RootPath, ".refsbees")), Is.False);
+            Assert.That(File.ReadAllText(log), Does.Contain("would clone"));
+        }
+        File.Delete(log);
+    }
+
+    [Test]
+    public void Log_NamesBothFilesAndOffsets()
+    {
+        var common = RandomBytes(16 * Cluster);
+        Create("a", [.. RandomBytes(Cluster), .. common]);
+        Create("b", [.. RandomBytes(2 * Cluster), .. common]);
+        var log = Path.GetTempFileName();
+        File.Delete(log);
+
+        for (var i = 0; i < 2; i++) // the second run must append
+        {
+            using var daemon = new Daemon(new Options { Volume = _volume.DriveLetter, HashTableSize = 4 << 20, Once = true, LogFile = log });
+            daemon.Run(CancellationToken.None);
+        }
+
+        var lines = File.ReadAllLines(log);
+        Assert.That(lines, Has.Length.EqualTo(2), "header and one clone");
+        var fields = lines[1].Split('\t');
+        // Either file can come first.
+        (string, string)[] ends = [(fields[4], fields[3]), (fields[6], fields[5])];
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(fields[1..3], Is.EqualTo(new[] { "clone", common.Length.ToString() }));
+            Assert.That(ends, Is.EquivalentTo(new[] { (@"\data\a", $"{Cluster}"), (@"\data\b", $"{2 * Cluster}") }));
+        }
+        File.Delete(log);
+    }
+
+    [Test]
     public void Daemon_JournalRecreated_ScansAgain()
     {
         RunDaemon();
@@ -779,7 +1058,7 @@ public class VolumeTests
     [Test]
     public void Daemon_ManyWorkersAndConcurrentWriters_KeepContent()
     {
-        var blocks = Enumerable.Range(0, 8).Select(static _ => RandomBytes(16 * Cluster)).ToArray();
+        var blocks = Enumerable.Range(0, 8).Select(_ => RandomBytes(16 * Cluster)).ToArray();
         var expected = new Dictionary<string, byte[]>();
         for (var i = 0; i < 200; i++)
         {

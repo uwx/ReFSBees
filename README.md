@@ -50,11 +50,22 @@ The tests create and format a temporary VHDX and must be run as administrator, p
 dotnet run --project ReFSBees.Test
 ```
 
+A soak test changes files at random while ReFSBees runs, is killed and restarted, and compares them with what they should contain. It **deletes** `\soak` and `\.refsbees` on the ReFS volume and the work directory, which must be on another volume, first. Publish both projects next to each other, then:
+
+```powershell
+ReFSBees.Test.exe soak R: C:\work 600    # for 600 seconds
+ReFSBees.Test.exe power R: C:\work 600   # cut the power while this runs, then:
+ReFSBees.Test.exe check R: C:\work
+```
+
 ## Usage
 
 ```powershell
 # Run with administrator privileges
 ReFSBees.exe --volume R: --hash-table-size 1GB
+
+# See what would be deduplicated, without changing anything
+ReFSBees.exe --volume R: --dry-run --log clones.tsv
 
 # Scan once and exit, e.g. from a scheduled task
 ReFSBees.exe --volume R: --once
@@ -69,6 +80,12 @@ ReFSBees.exe --volume R: --once
 | `--min-dedup-size` | Skip matches that free less than this, unless they cover a whole file | `16KB` |
 | `--workers` | Number of worker threads | CPU count |
 | `--once` | Exit after the volume is scanned and the journal is drained | Off |
+| `--rescan-days` | Scan the whole volume again after this many days, to find what was missed; `0` for never | `30` |
+| `--verify` | Read deduplicated data back from disk, and stop with exit code 3 if it changed. Slower | Off |
+| `--dry-run` | Scan once and estimate what would be deduplicated, but change nothing on the volume. Overlapping matches may be counted twice | Off |
+| `--log` | Append every change to this tab-separated file. It is never truncated or rotated | Off |
+
+The hash table needs 32 bytes per unique cluster to remember everything: 1 GB is enough for 128 GB of unique data with 4 KB clusters, or 2 TB with 64 KB clusters. A smaller table works, but misses some duplicates; ReFSBees suggests a size after the scan if it was too small.
 
 The hash table and scan position are stored in `.refsbees` on the volume. Delete that directory to start over.
 
@@ -80,6 +97,7 @@ The hash table and scan position are stored in `.refsbees` on the volume. Delete
 - **Same volume** — Source and destination files must reside on the same ReFS volume.
 - **Integrity Streams** — Only files with the same Integrity Streams setting are deduplicated against each other.
 - **Sparse files** — If the source file is sparse, the destination is made sparse as well.
+- **Not a substitute for backups** — Deduplicated files share one copy on disk. If it goes bad, all of them do.
 - **Files in use** — Files that are open for writing (or mapped writable) are skipped until they are closed. Programs that open a file for writing while it is being deduplicated wait until ReFSBees lets go of it, usually a few milliseconds, but occasionally seconds when the disk is busy or a virus scanner is active.
 - **Last cluster** — ReFS never shares a partly used last cluster, so files smaller than a cluster are not deduplicated.
 - **Reference limit** — ReFS allows about 8175 references per cluster. Further duplicates share a new copy.

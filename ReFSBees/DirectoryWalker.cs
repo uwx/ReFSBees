@@ -33,27 +33,41 @@ public sealed class DirectoryWalker
         }
     }
 
+    /// <summary>A walker with nothing to do yet.</summary>
+    public static DirectoryWalker Idle(IVolumeHandle volume) => new(volume, []);
+
     public bool IsComplete => _pending.Count == 0;
 
     /// <summary>The directories left to visit, bottom of the stack first.</summary>
     public List<string> SavePending() => _pending.Reverse().Select(static id => id.ToString()).ToList();
 
+    /// <summary>Also visit this directory and everything below, even if that has been done before.</summary>
+    public void Add(FILE_ID_128 directory) => _pending.Push(directory);
+
     /// <summary>
     /// Visit directories until at least <paramref name="minCount"/> files are found or none are left.
     /// </summary>
-    public HashSet<FILE_ID_128> NextBatch(int minCount)
+    /// <param name="failed">Receives the directories that could not be listed.</param>
+    public HashSet<FILE_ID_128> NextBatch(int minCount, List<FILE_ID_128> failed)
     {
         var files = new HashSet<FILE_ID_128>(); // hard links can list a file more than once
         while (files.Count < minCount && _pending.TryPop(out var directory))
-            Visit(directory, files);
+        {
+            if (!Visit(directory, files))
+                failed.Add(directory);
+        }
         return files;
     }
 
-    private unsafe void Visit(FILE_ID_128 directory, HashSet<FILE_ID_128> files)
+    /// <summary>
+    /// Add the files in a directory to <paramref name="files"/>, and its subdirectories to those left to visit.
+    /// Returns false if it could not be listed (completely). It is no error if it does not exist anymore.
+    /// </summary>
+    public unsafe bool Visit(FILE_ID_128 directory, HashSet<FILE_ID_128> files)
     {
-        using var handle = FileHelper.OpenById(_volume.Handle, directory);
+        using var handle = FileHelper.OpenById(_volume.Handle, directory, out var openError);
         if (handle is null)
-            return; // deleted meanwhile, or inaccessible
+            return Check(openError);
 
         fixed (byte* buffer = _buffer)
         {
@@ -71,9 +85,15 @@ public sealed class DirectoryWalker
                 }
             }
 
-            var error = Marshal.GetLastPInvokeError();
-            if (error != (int)WIN32_ERROR.ERROR_NO_MORE_FILES)
-                Console.Error.WriteLine($"Cannot list directory {directory}: {new Win32Exception(error).Message}");
+            var error = (WIN32_ERROR)Marshal.GetLastPInvokeError();
+            return Check(error == WIN32_ERROR.ERROR_NO_MORE_FILES ? WIN32_ERROR.ERROR_SUCCESS : error);
+        }
+
+        bool Check(WIN32_ERROR error)
+        {
+            if (error != WIN32_ERROR.ERROR_SUCCESS)
+                Console.Error.WriteLine($"Cannot list directory {directory}: {new Win32Exception((int)error).Message}");
+            return error == WIN32_ERROR.ERROR_SUCCESS;
         }
     }
 

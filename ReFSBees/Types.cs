@@ -40,8 +40,16 @@ public enum DedupOutcome
     SourceFull,
 }
 
-/// <summary>Files changed since a USN, and the USN to continue from.</summary>
-public readonly record struct JournalChanges(IReadOnlyCollection<FILE_ID_128> Files, long NextUsn);
+/// <summary>A file no longer has the content it had before it was deduplicated. Not to be continued from.</summary>
+public sealed class CorruptionException(string message) : Exception(message);
+
+/// <summary>What happened on a volume since a USN, and the USN to continue from.</summary>
+/// <param name="Files">Files whose data changed.</param>
+/// <param name="MovedFiles">Files that were only renamed or moved.</param>
+/// <param name="MovedDirectories">Directories that were renamed or moved.</param>
+public readonly record struct JournalChanges(
+    IReadOnlyCollection<FILE_ID_128> Files, IReadOnlyCollection<FILE_ID_128> MovedFiles,
+    IReadOnlyCollection<FILE_ID_128> MovedDirectories, long NextUsn);
 
 /// <summary>
 /// Scan state persisted to disk for crash recovery.
@@ -50,10 +58,18 @@ public sealed class ScanState
 {
     public ulong JournalId { get; set; }
     public long LastUsn { get; set; }
-    public bool InitialScanComplete { get; set; }
 
-    /// <summary>IDs of directories the initial scan has yet to visit; null if it has not started.</summary>
+    /// <summary>False while the whole volume is being scanned.</summary>
+    public bool ScanComplete { get; set; }
+
+    /// <summary>When the last scan of the whole volume was completed.</summary>
+    public DateTime LastScan { get; set; }
+
+    /// <summary>IDs of directories the scan has yet to visit; null if it has not started.</summary>
     public List<string>? PendingDirectories { get; set; }
+
+    /// <summary>Files and directories that were in use.</summary>
+    public List<RetryEntry>? Retries { get; set; }
 }
 
 [JsonSerializable(typeof(ScanState))]

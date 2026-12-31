@@ -15,6 +15,18 @@ public sealed record Options
     /// <summary>Exit once the initial scan is complete and the journal is drained.</summary>
     public bool Once { get; init; }
 
+    /// <summary>Read regions back from disk after deduplicating them.</summary>
+    public bool Verify { get; init; }
+
+    /// <summary>Only count what would be deduplicated, without changing anything on the volume.</summary>
+    public bool DryRun { get; init; }
+
+    /// <summary>File to log every change to.</summary>
+    public string? LogFile { get; init; }
+
+    /// <summary>Days between scans of the whole volume; 0 to scan it only once.</summary>
+    public int RescanDays { get; init; } = 30;
+
     public const string Usage = """
         Usage: ReFSBees --volume <drive or mount point> [options]
 
@@ -24,6 +36,12 @@ public sealed record Options
                                      cover a whole file (default: 16KB)
           --workers <n>              Worker threads (default: CPU count)
           --once                     Exit after the volume is scanned and the journal is drained
+          --rescan-days <n>          Scan the whole volume again after this many days, to find
+                                     what was missed; 0 for never (default: 30)
+          --log <file>               Append every change to this tab-separated file
+          --dry-run                  Scan once and report what would be deduplicated, but change
+                                     nothing on the volume
+          --verify                   Read deduplicated data back from disk, and stop if it changed
           --help                     Show this help
         """;
 
@@ -42,7 +60,18 @@ public sealed record Options
                 continue;
             }
 
-            if (name is not ("--volume" or "--hash-table-size" or "--min-dedup-size" or "--workers"))
+            if (name == "--verify")
+            {
+                options = options with { Verify = true };
+                continue;
+            }
+            if (name == "--dry-run")
+            {
+                options = options with { DryRun = true };
+                continue;
+            }
+
+            if (name is not ("--log" or "--rescan-days" or "--volume" or "--hash-table-size" or "--min-dedup-size" or "--workers"))
                 throw new FormatException($"Unknown option '{name}'.");
             if (++i == args.Length)
                 throw new FormatException($"{name} requires a value.");
@@ -52,6 +81,14 @@ public sealed record Options
             {
                 case "--volume":
                     volume = value;
+                    break;
+                case "--log":
+                    options = options with { LogFile = value };
+                    break;
+                case "--rescan-days":
+                    if (!int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out var days))
+                        throw new FormatException($"{name} must be a number of days.");
+                    options = options with { RescanDays = days };
                     break;
                 case "--hash-table-size":
                     options = options with { HashTableSize = ParseSize(name, value) };

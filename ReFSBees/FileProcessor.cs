@@ -1,5 +1,4 @@
 using System.ComponentModel;
-using Microsoft.Win32.SafeHandles;
 using Windows.Win32.Storage.FileSystem;
 
 namespace ReFSBees;
@@ -12,7 +11,7 @@ public sealed class FileProcessor(
 
     public long UnreadableFiles => Interlocked.Read(ref _unreadableFiles);
 
-    /// <returns>False if duplicates were found but files were in use, so that trying again later may help.</returns>
+    /// <returns>False if the file, or one it has duplicates in, was in use, so that trying again later may help.</returns>
     public bool Process(FILE_ID_128 fileId, CancellationToken cancellationToken = default)
     {
         var inUse = false;
@@ -23,20 +22,25 @@ public sealed class FileProcessor(
         {
             hasher.HashFile(fileId, OnDuplicate, cancellationToken);
         }
+        catch (Exception ex) when ((ex is IOException or Win32Exception)
+                                   && FileHelper.IsTemporary(ex is Win32Exception win32 ? win32.NativeErrorCode : ex.HResult & 0xFFFF))
+        {
+            inUse = true;
+        }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or Win32Exception)
         {
-            // Locked regions, checksum errors and the like only affect this file.
+            // Checksum errors and the like only affect this file.
             Interlocked.Increment(ref _unreadableFiles);
             Console.Error.WriteLine($"Skipping file {fileId}: {ex.Message}");
         }
         return !inUse;
 
-        long OnDuplicate(HashEntry existing, HashEntry candidate, SafeFileHandle candidateHandle)
+        long OnDuplicate(HashEntry existing, HashEntry candidate, SharedFile candidateFile)
         {
             if (!IsExhausted(existing)
-                && resolver.Resolve(existing, candidate, candidateHandle, floor) is { } request)
+                && resolver.Resolve(existing, candidate, candidateFile, floor) is { } request)
             {
-                var outcome = request.AlreadyShared ? DedupOutcome.Shared : agent.Deduplicate(request);
+                var outcome = request.AlreadyShared ? DedupOutcome.Shared : agent.Deduplicate(request, candidateFile);
                 if (outcome != DedupOutcome.SourceFull)
                 {
                     inUse |= outcome == DedupOutcome.InUse;
