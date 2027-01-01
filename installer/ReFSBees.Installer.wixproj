@@ -1,4 +1,4 @@
-<Project Sdk="Microsoft.WixToolset.Sdk/5.0.2-dotnet.2811440">
+<Project Sdk="WixToolset.Sdk/5.0.2">
   <PropertyGroup>
     <OutputName>ReFSBees-$(Version)-x64</OutputName>
     <OutputType>Package</OutputType>
@@ -10,6 +10,6 @@
     <DefineConstants>StageDir=$(StageDir);Version=$(Version);AppIconPath=$(AppIconPath)</DefineConstants>
   </PropertyGroup>
   <ItemGroup>
-    <PackageReference Include="Microsoft.WixToolset.UI.wixext" Version="5.0.2-dotnet.2811440" />
+    <PackageReference Include="WixToolset.UI.wixext" Version="5.0.2" />
   </ItemGroup>
 </Project>
