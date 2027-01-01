@@ -449,6 +449,8 @@ The service runs as LocalSystem. `--install-service` therefore checks that only 
 
 While there is nothing to do, nothing is written, so that hard drives can spin down.
 
+`ReFSBees.Configurator` is a separate WinUI 3 program. It does not contain any deduplication logic: it runs `ReFSBees.exe --install-service` and `--uninstall-service`, uses the service control manager to start and stop services, and reads the options back from the service command line. Release builds publish both programs with Native AOT and package them into an MSI with WiX; see the README.
+
 ---
 
 ## Platform Constraints

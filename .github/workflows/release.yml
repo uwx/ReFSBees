@@ -1,0 +1,61 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version for the MSI (for example 1.0.0)"
+        required: false
+        default: "0.0.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "11.0.x"
+
+      - name: Determine version
+        id: version
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF_TYPE -eq "tag") {
+            $version = $env:GITHUB_REF_NAME -replace "^v", ""
+          } elseif ("${{ inputs.version }}" -ne "") {
+            $version = "${{ inputs.version }}"
+          } else {
+            $version = "0.0.0"
+          }
+          if ($version -notmatch "^\d+\.\d+\.\d+(\.\d+)?$") {
+            throw "Version '$version' is not valid for an MSI (use x.y.z)."
+          }
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Build installer
+        shell: pwsh
+        run: .\scripts\Build-Installer.ps1 -Version "${{ steps.version.outputs.version }}"
+
+      - name: Upload MSI
+        uses: actions/upload-artifact@v4
+        with:
+          name: ReFSBees-${{ steps.version.outputs.version }}-x64
+          path: installer/bin/x64/Release/ReFSBees-${{ steps.version.outputs.version }}-x64.msi
+
+      - name: Create GitHub release
+        if: startsWith(github.ref, "refs/tags/v")
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $msi = "installer/bin/x64/Release/ReFSBees-${{ steps.version.outputs.version }}-x64.msi"
+          gh release create "$env:GITHUB_REF_NAME" $msi --title "ReFSBees ${{ steps.version.outputs.version }}" --generate-notes

@@ -30,3 +30,7 @@ replay_pid*
 *.user
 
 /publish
+
+# Release staging
+/stage
+/artifacts

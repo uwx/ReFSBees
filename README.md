@@ -35,7 +35,7 @@ ReFSBees is a port/adaptation of [Zygo/bees](https://github.com/Zygo/bees) (Best
 
 - **OS**: Windows Server 2016+ or Windows 10/11 with ReFS support
 - **Filesystem**: ReFS-formatted volume (4 KB or 64 KB cluster size)
-- **Runtime**: .NET 11.0+
+- **Runtime**: .NET 11.0+ (not needed for the self-contained release MSI)
 - **Privileges**: Administrator / elevated process (required for USN journal access and block cloning)
 
 ## Building
@@ -73,7 +73,7 @@ ReFSBees.exe --volume R: --once
 
 ### Running as a service
 
-A service starts with Windows, runs while nobody is logged on, and has up to 5 minutes to save its work when Windows shuts down. There is one for each volume:
+A service starts with Windows, runs while nobody is logged on, and has up to 5 minutes to save its work when Windows shuts down. There is one for each volume (the [configurator](#configurator) does the same from a window):
 
 ```powershell
 dotnet publish ReFSBees -c Release -r win-x64 --self-contained -o "C:\Program Files\ReFSBees"
@@ -88,6 +88,28 @@ The service has full access to the computer, so it can only be installed from a 
 - **Output** goes to `C:\ProgramData\ReFSBees\ReFSBees-R.log`, and problems also to the Windows event log (Application, source ReFSBees).
 - **External drives** can be unplugged. The service tries again every minute until the volume is back.
 - **If `--verify` finds that data has changed**, the service stops with an error, and is not restarted until you or Windows start it again.
+
+### Configurator
+
+`ReFSBees.Configurator.exe` is a WinUI 3 app that manages the services from a window. The installer puts it in the Start Menu, next to `ReFSBees.exe`; it needs administrator rights, because the services do.
+
+- Lists the ReFS volumes on the computer and the state of each service.
+- Lets you choose the options from the table above, shows the exact command line, and installs, changes, starts, stops and removes the service. **Apply & restart** stops the service and installs it again with the new options; the hash table and scan position are kept.
+- Shows the last lines of the service log and opens it.
+
+The settings are stored in the service's command line, so the configurator reads them back from there.
+
+### Installer and releases
+
+The MSI installs `ReFSBees.exe` (Native AOT, a single file, no .NET runtime needed) and the configurator (also Native AOT, with the Windows App SDK included) into `C:\Program Files\ReFSBees`, with a Start Menu shortcut. Stop and remove the services in the configurator before upgrading or uninstalling: Windows Installer cannot replace or delete files that a running service still uses.
+
+To build the MSI locally, run from an elevated prompt in the repository:
+
+```powershell
+.\scripts\Build-Installer.ps1 -Version 1.0.0
+```
+
+This publishes both projects with Native AOT and builds `installer\bin\x64\Release\ReFSBees-1.0.0-x64.msi` with WiX. Pushing a tag like `v1.0.0` runs `.github/workflows/release.yml`, which does the same and attaches the MSI to a GitHub release. The binaries are not code-signed.
 
 ### Checking that nothing was changed
 

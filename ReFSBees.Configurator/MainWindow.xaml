@@ -1,0 +1,291 @@
+<Window
+    x:Class="ReFSBees.Configurator.MainWindow"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:local="using:ReFSBees.Configurator"
+    Title="ReFSBees Configurator">
+
+    <Grid Background="{ThemeResource ApplicationPageBackgroundThemeBrush}">
+        <Grid.Resources>
+            <Style x:Key="CardStyle" TargetType="Border">
+                <Setter Property="Background" Value="{ThemeResource CardBackgroundFillColorDefaultBrush}" />
+                <Setter Property="BorderBrush" Value="{ThemeResource CardStrokeColorDefaultBrush}" />
+                <Setter Property="BorderThickness" Value="1" />
+                <Setter Property="CornerRadius" Value="8" />
+                <Setter Property="Padding" Value="18" />
+            </Style>
+
+            <DataTemplate x:Key="VolumeTemplate" x:DataType="local:VolumeItem">
+                <Grid Padding="4,8" ColumnSpacing="12">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <Border Width="42" Height="42" CornerRadius="8" Background="{ThemeResource AccentFillColorDefaultBrush}">
+                        <TextBlock Text="{x:Bind DisplayName}" Foreground="White" FontWeight="SemiBold"
+                                   HorizontalAlignment="Center" VerticalAlignment="Center" />
+                    </Border>
+                    <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                        <TextBlock Text="{x:Bind Title}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
+                        <TextBlock Text="{x:Bind Summary}" Style="{ThemeResource CaptionTextBlockStyle}"
+                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextTrimming="CharacterEllipsis" />
+                    </StackPanel>
+                    <Ellipse Grid.Column="2" Width="10" Height="10" Fill="{x:Bind StateBrush}" VerticalAlignment="Center" />
+                </Grid>
+            </DataTemplate>
+        </Grid.Resources>
+
+        <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="320" />
+            <ColumnDefinition Width="*" />
+        </Grid.ColumnDefinitions>
+
+        <!-- Sidebar -->
+        <Grid Grid.Column="0" Background="{ThemeResource SolidBackgroundFillColorSecondaryBrush}"
+              BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="0,0,1,0" Padding="16">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="*" />
+                <RowDefinition Height="Auto" />
+            </Grid.RowDefinitions>
+
+            <StackPanel>
+                <TextBlock Text="ReFSBees" Style="{ThemeResource TitleTextBlockStyle}" />
+                <TextBlock Text="Deduplication service configurator" Style="{ThemeResource CaptionTextBlockStyle}"
+                           Foreground="{ThemeResource TextFillColorSecondaryBrush}" Margin="0,2,0,0" />
+            </StackPanel>
+
+            <Grid Grid.Row="1" Margin="0,22,0,8">
+                <TextBlock Text="Volumes" Style="{ThemeResource BodyStrongTextBlockStyle}" VerticalAlignment="Center" />
+                <Button x:Name="RefreshButton" Content="Refresh" HorizontalAlignment="Right" Click="RefreshButton_Click" />
+            </Grid>
+
+            <ListView x:Name="VolumeList" Grid.Row="2" SelectionMode="Single"
+                      SelectionChanged="VolumeList_SelectionChanged"
+                      ItemTemplate="{StaticResource VolumeTemplate}" />
+
+            <TextBlock x:Name="EmptyVolumesText" Grid.Row="2" Text="No ReFS volumes found. Connect a ReFS drive and click Refresh."
+                       Style="{ThemeResource BodyTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                       TextWrapping="Wrap" VerticalAlignment="Center" HorizontalAlignment="Center" Margin="12"
+                       Visibility="Collapsed" />
+
+            <TextBlock Grid.Row="3" Text="ReFSBees only works on ReFS volumes. The service runs with administrator rights and starts with Windows."
+                       Style="{ThemeResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                       TextWrapping="Wrap" Margin="0,12,0,0" />
+        </Grid>
+
+        <!-- Details -->
+        <Grid Grid.Column="1" Padding="24,20,24,0">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="*" />
+            </Grid.RowDefinitions>
+
+            <Grid Grid.Row="0" Margin="0,0,0,12">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <StackPanel>
+                    <TextBlock x:Name="VolumeTitle" Text="Select a volume" Style="{ThemeResource TitleTextBlockStyle}" />
+                    <TextBlock x:Name="VolumeSubtitle" Text="Choose a ReFS volume on the left to configure its deduplication service."
+                               Style="{ThemeResource BodyTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                               Margin="0,2,0,0" TextWrapping="Wrap" />
+                </StackPanel>
+                <Border x:Name="StatusPill" Grid.Column="1" CornerRadius="12" Padding="10,4"
+                        VerticalAlignment="Top" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                        BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1">
+                    <StackPanel Orientation="Horizontal" Spacing="6">
+                        <Ellipse x:Name="StatusDot" Width="8" Height="8" VerticalAlignment="Center" />
+                        <TextBlock x:Name="StatusText" Text="No volume selected" Style="{ThemeResource CaptionTextBlockStyle}" />
+                    </StackPanel>
+                </Border>
+            </Grid>
+
+            <InfoBar x:Name="MessageBar" Grid.Row="1" IsOpen="False" IsClosable="True" Margin="0,0,0,12" />
+
+            <ScrollViewer Grid.Row="2" VerticalScrollBarVisibility="Auto" Padding="0,0,8,0">
+                <StackPanel Spacing="12" Margin="0,0,0,24">
+
+                    <!-- Service card -->
+                    <Border Style="{StaticResource CardStyle}">
+                        <StackPanel Spacing="12">
+                            <TextBlock Text="Service" Style="{ThemeResource SubtitleTextBlockStyle}" />
+                            <TextBlock x:Name="ServiceSummary" Text="Not installed." TextWrapping="Wrap"
+                                       Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            <StackPanel Orientation="Horizontal" Spacing="8">
+                                <Button x:Name="InstallButton" Style="{ThemeResource AccentButtonStyle}"
+                                        Content="Install service" Click="InstallButton_Click" />
+                                <Button x:Name="StartButton" Content="Start" Click="StartButton_Click" />
+                                <Button x:Name="StopButton" Content="Stop" Click="StopButton_Click" />
+                                <Button x:Name="RemoveButton" Content="Remove" Click="RemoveButton_Click" />
+                            </StackPanel>
+                            <StackPanel Orientation="Horizontal" Spacing="8" x:Name="BusyPanel" Visibility="Collapsed">
+                                <ProgressRing x:Name="BusyRing" Width="18" Height="18" IsActive="False" />
+                                <TextBlock x:Name="BusyText" VerticalAlignment="Center"
+                                           Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            </StackPanel>
+                        </StackPanel>
+                    </Border>
+
+                    <!-- Settings card -->
+                    <Border Style="{StaticResource CardStyle}">
+                        <StackPanel Spacing="14">
+                            <TextBlock Text="Settings" Style="{ThemeResource SubtitleTextBlockStyle}" />
+                            <Grid ColumnSpacing="18" RowSpacing="14">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="Auto" />
+                                </Grid.RowDefinitions>
+
+                                <!-- Hash table size -->
+                                <StackPanel Grid.Row="0" Grid.Column="0" Spacing="4">
+                                    <TextBlock Text="Hash table size" Style="{ThemeResource BodyStrongTextBlockStyle}" />
+                                    <Grid ColumnSpacing="8">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="90" />
+                                        </Grid.ColumnDefinitions>
+                                        <NumberBox x:Name="HashSizeBox"
+                                                   SpinButtonPlacementMode="Compact" ValueChanged="HashSize_Changed" />
+                                        <ComboBox x:Name="HashSizeUnit" Grid.Column="1" SelectedIndex="1"
+                                                  SelectionChanged="Combo_Changed">
+                                            <ComboBoxItem Content="MB" />
+                                            <ComboBoxItem Content="GB" />
+                                        </ComboBox>
+                                    </Grid>
+                                    <TextBlock x:Name="HashHint" Style="{ThemeResource CaptionTextBlockStyle}"
+                                               Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap"
+                                               Text="32 bytes per unique block. 1 GB covers about 128 GB of data at 4 KB blocks, or 2 TB at 64 KB blocks." />
+                                </StackPanel>
+
+                                <!-- Block size -->
+                                <StackPanel Grid.Row="0" Grid.Column="1" Spacing="4">
+                                    <TextBlock Text="Block size" Style="{ThemeResource BodyStrongTextBlockStyle}" />
+                                    <ComboBox x:Name="BlockSizeCombo" HorizontalAlignment="Stretch" SelectionChanged="Combo_Changed">
+                                        <ComboBoxItem Content="Automatic (cluster size)" Tag="0" />
+                                        <ComboBoxItem Content="4 KB" Tag="4096" />
+                                        <ComboBoxItem Content="16 KB" Tag="16384" />
+                                        <ComboBoxItem Content="64 KB" Tag="65536" />
+                                        <ComboBoxItem Content="256 KB" Tag="262144" />
+                                        <ComboBoxItem Content="1 MB" Tag="1048576" />
+                                    </ComboBox>
+                                    <TextBlock Style="{ThemeResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                               TextWrapping="Wrap"
+                                               Text="Larger blocks need a smaller hash table, but miss duplicates that are not aligned to them." />
+                                </StackPanel>
+
+                                <!-- Workers -->
+                                <StackPanel Grid.Row="1" Grid.Column="0" Spacing="4">
+                                    <TextBlock Text="Worker threads" Style="{ThemeResource BodyStrongTextBlockStyle}" />
+                                    <ComboBox x:Name="WorkersCombo" HorizontalAlignment="Stretch" SelectionChanged="Combo_Changed">
+                                        <ComboBoxItem Content="Automatic (recommended)" Tag="" />
+                                        <ComboBoxItem Content="1" Tag="1" />
+                                        <ComboBoxItem Content="2" Tag="2" />
+                                        <ComboBoxItem Content="4" Tag="4" />
+                                        <ComboBoxItem Content="8" Tag="8" />
+                                        <ComboBoxItem Content="16" Tag="16" />
+                                    </ComboBox>
+                                    <TextBlock Style="{ThemeResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                               TextWrapping="Wrap" Text="Automatic uses one worker on hard drives, otherwise one per CPU core." />
+                                </StackPanel>
+
+                                <!-- Verify -->
+                                <StackPanel Grid.Row="1" Grid.Column="1" Spacing="4">
+                                    <TextBlock Text="Verification" Style="{ThemeResource BodyStrongTextBlockStyle}" />
+                                    <ToggleSwitch x:Name="VerifySwitch" OnContent="On" OffContent="Off" Toggled="Verify_Toggled" />
+                                    <TextBlock Style="{ThemeResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                               TextWrapping="Wrap" Text="Read cloned data back from disk and stop the service if it changed. Slower." />
+                                </StackPanel>
+
+                                <!-- Rescan days -->
+                                <StackPanel Grid.Row="2" Grid.Column="0" Spacing="4">
+                                    <TextBlock Text="Full rescan interval (days)" Style="{ThemeResource BodyStrongTextBlockStyle}" />
+                                    <NumberBox x:Name="RescanDaysBox" SpinButtonPlacementMode="Compact"
+                                               ValueChanged="RescanDays_Changed" />
+                                    <TextBlock Style="{ThemeResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                               TextWrapping="Wrap" Text="Finds duplicates missed earlier. 0 scans the volume only once." />
+                                </StackPanel>
+
+                                <!-- Min dedup size -->
+                                <StackPanel Grid.Row="2" Grid.Column="1" Spacing="4">
+                                    <TextBlock Text="Minimum match size (KB)" Style="{ThemeResource BodyStrongTextBlockStyle}" />
+                                    <NumberBox x:Name="MinDedupBox"
+                                               SpinButtonPlacementMode="Compact" ValueChanged="MinDedup_Changed" />
+                                    <TextBlock Style="{ThemeResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                               TextWrapping="Wrap" Text="Matches that free less are skipped, unless they cover a whole file." />
+                                </StackPanel>
+
+                                <!-- State directory -->
+                                <StackPanel Grid.Row="3" Grid.ColumnSpan="2" Spacing="4">
+                                    <TextBlock Text="State directory" Style="{ThemeResource BodyStrongTextBlockStyle}" />
+                                    <Grid ColumnSpacing="8">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBox x:Name="StateDirectoryBox" PlaceholderText="Default: .refsbees on the volume"
+                                                 TextChanged="Text_Changed" />
+                                        <Button Grid.Column="1" Content="Browse…" Click="BrowseState_Click" />
+                                    </Grid>
+                                    <TextBlock Style="{ThemeResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                               TextWrapping="Wrap" Text="Put the hash table on another drive (preferably an SSD) for large volumes." />
+                                </StackPanel>
+
+                                <!-- Log file -->
+                                <StackPanel Grid.Row="4" Grid.ColumnSpan="2" Spacing="4">
+                                    <TextBlock Text="Clone log file" Style="{ThemeResource BodyStrongTextBlockStyle}" />
+                                    <Grid ColumnSpacing="8">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBox x:Name="LogFileBox" PlaceholderText="Optional tab-separated log of every change"
+                                                 TextChanged="Text_Changed" />
+                                        <Button Grid.Column="1" Content="Browse…" Click="BrowseLog_Click" />
+                                    </Grid>
+                                </StackPanel>
+                            </Grid>
+                        </StackPanel>
+                    </Border>
+
+                    <!-- Command preview -->
+                    <Expander Header="Command preview" IsExpanded="False">
+                        <TextBlock x:Name="CommandPreview" FontFamily="Consolas" FontSize="12" TextWrapping="Wrap"
+                                   IsTextSelectionEnabled="True" Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                   Margin="0,4,0,4" />
+                    </Expander>
+
+                    <!-- Log card -->
+                    <Border Style="{StaticResource CardStyle}">
+                        <StackPanel Spacing="8">
+                            <Grid>
+                                <TextBlock Text="Service log" Style="{ThemeResource SubtitleTextBlockStyle}" />
+                                <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Spacing="8">
+                                    <Button Content="Refresh" Click="RefreshLog_Click" />
+                                    <Button Content="Open log" Click="OpenLog_Click" />
+                                </StackPanel>
+                            </Grid>
+                            <TextBlock x:Name="LogPathText" Style="{ThemeResource CaptionTextBlockStyle}"
+                                       Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap" />
+                            <TextBox x:Name="LogBox" IsReadOnly="True" AcceptsReturn="True" TextWrapping="NoWrap"
+                                     FontFamily="Consolas" FontSize="12" Height="160"
+                                     ScrollViewer.HorizontalScrollBarVisibility="Auto" ScrollViewer.VerticalScrollBarVisibility="Auto"
+                                     IsSpellCheckEnabled="False" PlaceholderText="No log yet." />
+                        </StackPanel>
+                    </Border>
+                </StackPanel>
+            </ScrollViewer>
+        </Grid>
+    </Grid>
+</Window>
