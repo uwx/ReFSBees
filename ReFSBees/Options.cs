@@ -40,6 +40,10 @@ public sealed record Options
 
     public const string Usage = """
         Usage: ReFSBees --volume <drive or mount point> [options]
+               ReFSBees --install-service --volume <drive or mount point> [options]
+               ReFSBees --uninstall-service --volume <drive or mount point>
+
+        A service starts with Windows, and has time to save its work when Windows shuts down.
 
           --volume <path>            ReFS volume drive letter or mount point (required)
           --hash-table-size <size>   Hash table size, e.g. 512MB (default: 1GB)

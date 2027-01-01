@@ -13,6 +13,7 @@ This document describes the architectural design of ReFSBees, a best-effort bloc
 - [Deduplication Pipeline](#deduplication-pipeline)
 - [Safety & Data Integrity](#safety--data-integrity)
 - [Persistence & Crash Recovery](#persistence--crash-recovery)
+- [Running as a Service](#running-as-a-service)
 - [Platform Constraints](#platform-constraints)
 - [Key Architectural Differences from bees](#key-architectural-differences-from-bees)
 
@@ -428,11 +429,23 @@ ReFSBees persists two pieces of state, in `.refsbees` on the volume or in `<--st
 |---|---|
 | Clean shutdown | Resume from saved USN position |
 | Console closed, logoff, or Windows shutdown | Files are released first, then the state is saved. If that takes longer than Windows allows (about 5 seconds), resume from the last checkpoint |
+| Service stopped, or Windows shutdown while running as a service | As for a clean shutdown. Services get `SERVICE_CONTROL_PRESHUTDOWN` before the others are stopped, and the timeout is set to 5 minutes |
+| Drive unplugged | Nothing is saved, as files on it look as if they had been deleted. Before every save, the first sector of the volume is read, because ReFS still answers journal queries from memory. A service tries again every minute, and resumes from the last checkpoint |
 | Crash during scanning | Resume from the last checkpoint (every minute, or less often if writing the hash table takes more than 6 seconds); some files may be re-scanned (idempotent) |
 | Crash or power loss during dedup | No harm — both files have the same content, so it does not matter how far the clone got. |
 | Journal ID changed or journal wrapped | Full re-scan triggered |
 | Hash table file missing or of another size | Full re-scan with empty table (all blocks are new) |
 | State file missing or corrupt | Full re-scan triggered |
+
+---
+
+## Running as a Service
+
+`ServiceHost` runs the same `Daemon` as the console program, and only differs in where the stop signal comes from, and in that errors make it try again instead of exiting. The exception is corruption: it stops with service-specific exit code 3, and the configured restart does not apply, as that is only for crashes. One crash is expected: if the drive with the memory-mapped hash table is unplugged, accessing it cannot be handled.
+
+The service runs as LocalSystem. `--install-service` therefore checks that only administrators can change the program's directory, its contents, and the directories above it. The directories for logs and state are created with access for administrators only (and read access for users to the logs).
+
+While there is nothing to do, nothing is written, so that hard drives can spin down.
 
 ---
 

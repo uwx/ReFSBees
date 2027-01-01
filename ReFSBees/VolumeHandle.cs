@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
 using Windows.Win32.Foundation;
 using Windows.Win32.Storage.FileSystem;
@@ -8,6 +9,8 @@ namespace ReFSBees;
 
 public sealed class VolumeHandle : IVolumeHandle
 {
+    private readonly string _name;
+
     public string RootPath { get; }
     public int ClusterSize { get; }
     public SafeFileHandle Handle { get; }
@@ -26,11 +29,7 @@ public sealed class VolumeHandle : IVolumeHandle
 
         ClusterSize = CheckVolume(RootPath);
 
-        Span<char> name = stackalloc char[50]; // "\\?\Volume{GUID}\"
-        if (!GetVolumeNameForVolumeMountPoint(RootPath, name))
-            throw new Win32Exception();
-
-        var volumeName = name[..name.IndexOf('\0')].TrimEnd('\\').ToString();
+        var volumeName = _name = GetName(RootPath);
         Handle = CreateFile(
             volumeName,
             (uint)(GENERIC_ACCESS_RIGHTS.GENERIC_READ | GENERIC_ACCESS_RIGHTS.GENERIC_WRITE),
@@ -49,7 +48,7 @@ public sealed class VolumeHandle : IVolumeHandle
             StateDirectory = stateDirectory is null
                 ? ownDirectory
                 : Path.Combine(stateDirectory, volumeName[volumeName.IndexOf('{')..]);
-            Directory.CreateDirectory(StateDirectory);
+            Permissions.CreateProtectedDirectory(StateDirectory);
 
             var state = GetId(StateDirectory);
             if (state.VolumeSerialNumber == GetId(RootPath).VolumeSerialNumber)
@@ -62,6 +61,14 @@ public sealed class VolumeHandle : IVolumeHandle
             Handle.Dispose();
             throw;
         }
+    }
+
+    private static string GetName(string root)
+    {
+        Span<char> name = stackalloc char[50]; // "\\?\Volume{GUID}\"
+        if (!GetVolumeNameForVolumeMountPoint(root, name))
+            throw new Win32Exception();
+        return name[..name.IndexOf('\0')].TrimEnd('\\').ToString();
     }
 
     private static FILE_ID_INFO GetId(string directory)
@@ -97,6 +104,31 @@ public sealed class VolumeHandle : IVolumeHandle
         if (handle.IsInvalid)
             throw new Win32Exception();
         return handle;
+    }
+
+    /// <summary>Make sure that the volume has not gone away, without waking up the drive.</summary>
+    /// <exception cref="Win32Exception">It has.</exception>
+    public void EnsureMounted()
+    {
+        if (GetName(RootPath) != _name)
+            throw new Win32Exception((int)WIN32_ERROR.ERROR_WRONG_DISK);
+    }
+
+    /// <summary>Make sure that the drive has not been unplugged.</summary>
+    /// <exception cref="IOException">It has.</exception>
+    public unsafe void EnsurePresent()
+    {
+        // ReFS still answers many requests from memory, but reading from the volume itself is never cached.
+        const int size = 4096; // at least the sector size
+        var buffer = NativeMemory.AlignedAlloc(size, size);
+        try
+        {
+            RandomAccess.Read(Handle, new Span<byte>(buffer, size), 0);
+        }
+        finally
+        {
+            NativeMemory.AlignedFree(buffer);
+        }
     }
 
     public void Dispose() => Handle.Dispose();

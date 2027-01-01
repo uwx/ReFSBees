@@ -41,7 +41,12 @@ public enum DedupOutcome
 }
 
 /// <summary>A file no longer has the content it had before it was deduplicated. Not to be continued from.</summary>
-public sealed class CorruptionException(string message) : Exception(message);
+public sealed class CorruptionException(string message) : Exception(message)
+{
+    public const int ExitCode = 3;
+
+    public const string Advice = "Stopped to prevent further damage. Restore the file from a backup and check the disk before running ReFSBees again.";
+}
 
 /// <summary>What happened on a volume since a USN, and the USN to continue from.</summary>
 /// <param name="Files">Files whose data changed.</param>

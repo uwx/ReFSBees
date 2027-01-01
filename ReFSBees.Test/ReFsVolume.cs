@@ -23,6 +23,8 @@ public sealed partial class ReFsVolume : IDisposable
     private string? _volumeGuid;
     private bool _disposed;
 
+    public bool IsDisposed => _disposed;
+
     public string DriveLetter => _driveLetter ?? throw new InvalidOperationException("Volume not mounted");
     public string VolumePath => $@"\\.\{_driveLetter}";
     public string RootPath => $@"{_driveLetter}\";

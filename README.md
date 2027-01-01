@@ -71,6 +71,24 @@ ReFSBees.exe --volume R: --dry-run --log clones.tsv
 ReFSBees.exe --volume R: --once
 ```
 
+### Running as a service
+
+A service starts with Windows, runs while nobody is logged on, and has up to 5 minutes to save its work when Windows shuts down. There is one for each volume:
+
+```powershell
+dotnet publish ReFSBees -c Release -r win-x64 --self-contained -o "C:\Program Files\ReFSBees"
+& "C:\Program Files\ReFSBees\ReFSBees.exe" --install-service --volume R: --hash-table-size 1GB
+& "C:\Program Files\ReFSBees\ReFSBees.exe" --uninstall-service --volume R:
+```
+
+All options work except `--once` and `--dry-run`. To change them or to update ReFSBees, uninstall the service, and install it again; it continues where it was.
+
+The service has full access to the computer, so it can only be installed from a directory that other users than administrators cannot change, such as one in `C:\Program Files`.
+
+- **Output** goes to `C:\ProgramData\ReFSBees\ReFSBees-R.log`, and problems also to the Windows event log (Application, source ReFSBees).
+- **External drives** can be unplugged. The service tries again every minute until the volume is back.
+- **If `--verify` finds that data has changed**, the service stops with an error, and is not restarted until you or Windows start it again.
+
 ### Checking that nothing was changed
 
 `scripts\Test-FileHashes.ps1` is an independent check. It saves a hash of every file before, and compares afterwards:
@@ -111,7 +129,7 @@ The hash table needs 32 bytes per unique block to remember everything: 1 GB is e
 
 The hash table and scan position are stored in `.refsbees` on the volume, unless `--state-directory` is used. Delete that directory to start over. It is not deleted when you switch to `--state-directory`.
 
-Progress is saved every minute or so, even within large files. Stop ReFSBees with Ctrl+C at any time, and it continues there. Closing its window, logging off and shutting down Windows stop it cleanly, too. Windows only allows a few seconds for that, though, so with a large hash table on a slow drive, it may have to repeat what it did since progress was last saved. Do not kill it in Task Manager if you can avoid it: until Windows has closed the files it was using, which can take a few seconds on a busy drive, other programs may be refused access to them.
+Progress is saved every minute or so, even within large files. Stop ReFSBees with Ctrl+C at any time, and it continues there. Closing its window, logging off and shutting down Windows stop it cleanly, too. Windows only allows a few seconds for that, though, so with a large hash table on a slow drive, it may have to repeat what it did since progress was last saved. A [service](#running-as-a-service) has more time. Do not kill it in Task Manager if you can avoid it: until Windows has closed the files it was using, which can take a few seconds on a busy drive, other programs may be refused access to them.
 
 ## Constraints & Limitations
 

@@ -1,5 +1,8 @@
+using System.ComponentModel;
 using System.Diagnostics;
 using System.IO.MemoryMappedFiles;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using Microsoft.Win32.SafeHandles;
 using Windows.Win32;
 using Windows.Win32.Storage.FileSystem;
@@ -69,6 +72,153 @@ public class FileQueueTests
         queue.AddChanged(Id);
         queue.AddChanged(other);
         Assert.That(queue.Save().Select(static f => f.Id), Is.EqualTo(new[] { other.ToString(), Id.ToString() }));
+    }
+}
+
+[TestFixture]
+public class ServiceTests
+{
+    [TestCase("r:", "ReFSBees-R")]
+    [TestCase(@"R:\", "ReFSBees-R")]
+    [TestCase(@"C:\mnt\my disk", "ReFSBees-C-MNT-MY-DISK")]
+    public void NameFor(string volume, string expected)
+        => Assert.That(ServiceInstaller.NameFor(volume), Is.EqualTo(expected));
+
+    [Test]
+    public void CommandLine_QuotesAndMakesPathsAbsolute()
+    {
+        var directory = Environment.CurrentDirectory;
+        Assert.That(
+            ServiceInstaller.CommandLine(@"C:\Program Files\x.exe", ["--volume", "R:", "--log", "a", "--state-directory", @"C:\my state\", "--verify"]),
+            Is.EqualTo($"\"C:\\Program Files\\x.exe\" --service --volume R: --log {Path.Combine(directory, "a")} --state-directory \"C:\\my state\\\\\" --verify"));
+    }
+
+    [Test]
+    public void Log_StartsOverWhenLarge_KeepingThePrevious()
+    {
+        var directory = Directory.CreateTempSubdirectory("refsbees-test-").FullName;
+        var path = Path.Combine(directory, "x.log");
+        using (var log = new ServiceLog(path, maxSize: 1000))
+        {
+            var (output, error) = (log.CreateWriter(), log.CreateWriter());
+            for (var i = 0; i < 100; i++)
+                (i % 2 == 0 ? output : error).WriteLine($"line {i}");
+        }
+        var old = File.ReadAllLines(Path.Combine(directory, "x.old.log"));
+        var current = File.ReadAllLines(path);
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(current[^1], Does.EndWith(" line 99"));
+            Assert.That(old[^1].Split(' ')[^1], Is.EqualTo((int.Parse(current[0].Split(' ')[^1]) - 1).ToString()));
+            Assert.That(new FileInfo(path).Length, Is.LessThan(1200));
+        }
+        Directory.Delete(directory, recursive: true);
+    }
+
+    [Test]
+    public void KeepRunning_RetriesAndReportsOnce_ButStopsOnCorruption()
+    {
+        var problems = new List<string>();
+        var runs = 0;
+        var exitCode = ServiceHost.KeepRunning(
+            _ => throw (++runs < 4 ? new IOException("gone") : new CorruptionException("bad")),
+            TimeSpan.FromMilliseconds(200), problems.Add, CancellationToken.None);
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(exitCode, Is.EqualTo(3));
+            Assert.That(runs, Is.EqualTo(4));
+            Assert.That(problems, Has.Count.EqualTo(2));
+            Assert.That(problems[1], Does.Contain("bad"));
+        }
+    }
+
+    [Test]
+    public void KeepRunning_StoppedWhileWaiting_ReturnsAtOnce()
+    {
+        using var stop = new CancellationTokenSource();
+        Assert.That(
+            ServiceHost.KeepRunning(_ => throw new IOException("gone"), TimeSpan.FromHours(1), _ => stop.CancelAfter(50), stop.Token),
+            Is.Zero);
+    }
+
+    [Test]
+    public void FindUnprotected_FindsWhatUsersCanChange()
+    {
+        var directory = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), $"refsbees-test-{Guid.NewGuid()}");
+        Permissions.CreateProtectedDirectory(directory, readable: true);
+        try
+        {
+            var program = Path.Combine(directory, "x.exe");
+            var library = Path.Combine(directory, "x.dll");
+            File.WriteAllText(program, "");
+            File.WriteAllText(library, "");
+            Assert.That(Permissions.FindUnprotected(program), Is.Null);
+
+            var security = new FileInfo(library).GetAccessControl();
+            security.AddAccessRule(new FileSystemAccessRule(
+                new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null), FileSystemRights.Write, AccessControlType.Allow));
+            new FileInfo(library).SetAccessControl(security);
+            Assert.That(Permissions.FindUnprotected(program), Is.EqualTo(library));
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    [Test]
+    public void DriveUnpluggedWhileIdle_IsNoticed()
+    {
+        Privileges.EnableBackupAndRestore();
+        var state = Directory.CreateTempSubdirectory("refsbees-test-").FullName;
+        using (var volume = ReFsVolume.Create(2UL * 1024 * 1024 * 1024))
+        {
+            File.WriteAllBytes(Path.Combine(volume.RootPath, "a"), new byte[100_000]);
+            using var daemon = new Daemon(new Options { Volume = volume.DriveLetter, HashTableSize = 4 * 1024 * 1024, StateDirectory = state });
+            var run = Task.Run(() => daemon.Run(CancellationToken.None));
+            Assert.That(() => daemon.FilesProcessed, Is.Positive.After(60_000, 50));
+            Thread.Sleep(5000);
+            Assert.That(run.IsCompleted, Is.False);
+            volume.Dispose();
+            Assert.That(() => run.IsCompleted, Is.True.After(20_000, 50));
+            Assert.That(run.IsFaulted, Is.True);
+        }
+        Directory.Delete(state, recursive: true);
+    }
+
+    [Test]
+    public void DriveUnplugged_KeepsSavedState()
+    {
+        Privileges.EnableBackupAndRestore();
+        var state = Directory.CreateTempSubdirectory("refsbees-test-").FullName;
+        using var volume = ReFsVolume.Create(2UL * 1024 * 1024 * 1024);
+        var data = new byte[256 * 1024 * 1024];
+        Random.Shared.NextBytes(data);
+        File.WriteAllBytes(Path.Combine(volume.RootPath, "a"), data);
+
+        var options = new Options { Volume = volume.DriveLetter, HashTableSize = 4 * 1024 * 1024, Workers = 1, StateDirectory = state };
+        RunUntilItReads(static _ => { });
+        var file = Directory.GetFiles(state, "refsbees-state.json", SearchOption.AllDirectories).Single();
+        var saved = File.ReadAllText(file);
+        Assert.That(saved, Does.Contain("Offset"));
+
+        Assert.That(() => RunUntilItReads(_ => volume.Dispose()), Throws.InstanceOf<Win32Exception>().Or.InstanceOf<IOException>());
+        Assert.That(File.ReadAllText(file), Is.EqualTo(saved), "the file is not done");
+        Directory.Delete(state, recursive: true);
+
+        void RunUntilItReads(Action<Daemon> then)
+        {
+            using var cancel = new CancellationTokenSource();
+            using var daemon = new Daemon(options);
+            var run = Task.Run(() => daemon.Run(cancel.Token));
+            Assert.That(() => daemon.BytesRead, Is.Positive.After(60_000, 1));
+            then(daemon);
+            if (volume.IsDisposed)
+                Assert.That(() => run.IsCompleted, Is.True.After(60_000, 50), "must notice");
+            cancel.Cancel();
+            run.GetAwaiter().GetResult();
+        }
     }
 }
 
@@ -1083,6 +1233,32 @@ public class VolumeTests(int clusterSize)
             Assert.That(state.Files!.Single(f => f.Id == IdOf(path).ToString()).Offset, Is.Positive);
             Assert.That(state.ScanComplete, Is.False);
         });
+    }
+
+    [Test]
+    public void Service_DeduplicatesAndSavesStateWhenStopped()
+    {
+        var data = RandomBytes(16 * Cluster);
+        var a = Create("a", data);
+        var b = Create("b", data);
+        var volume = _volume.DriveLetter;
+        Permissions.CreateProtectedDirectory(ServiceInstaller.LogDirectory, readable: true);
+        File.Delete(ServiceInstaller.LogPathFor(volume));
+
+        ServiceInstaller.Install(volume, ServiceInstaller.CommandLine(
+            Path.ChangeExtension(typeof(Daemon).Assembly.Location, ".exe"),
+            ["--volume", volume, "--hash-table-size", "4MB"]));
+        try
+        {
+            Assert.That(() => ClustersOf(b).SequenceEqual(ClustersOf(a)), Is.True.After(120_000, 1000));
+        }
+        finally
+        {
+            ServiceInstaller.Uninstall(volume);
+        }
+        ChangeState(static state => Assert.That(state.JournalId, Is.Not.Zero, "must be saved"));
+        Assert.That(File.ReadAllLines(ServiceInstaller.LogPathFor(volume))[^1], Does.EndWith("Stopped"));
+        Assert.That(() => ServiceInstaller.Uninstall(volume), Throws.InstanceOf<Win32Exception>(), "gone");
     }
 
     [Test]

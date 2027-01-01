@@ -40,6 +40,7 @@ public sealed class Daemon : IDisposable
     private long _walkEndUsn; // end of the journal when the walk was finished
     private long _lastCheckpoint;
     private TimeSpan _checkpointInterval = MinCheckpointInterval;
+    private bool _unsaved = true; // lets the drive spin down when there is nothing to do
     private long _filesProcessed;
     private long _lastProgress;
 
@@ -154,7 +155,7 @@ public sealed class Daemon : IDisposable
         {
             while (Step(cancellationToken))
             {
-                if (Stopwatch.GetElapsedTime(_lastCheckpoint) >= _checkpointInterval)
+                if (_unsaved && Stopwatch.GetElapsedTime(_lastCheckpoint) >= _checkpointInterval)
                     Checkpoint();
                 if (!_walker.IsComplete || _queue.Count > 0)
                     PrintProgressSometimes();
@@ -212,6 +213,8 @@ public sealed class Daemon : IDisposable
         if (_options.Once && !_retries.HasNew)
             return false;
 
+        // The journal can still be read from memory after a drive has been unplugged.
+        _volume.EnsureMounted();
         cancellationToken.WaitHandle.WaitOne(PollInterval);
         return true;
     }
@@ -224,6 +227,7 @@ public sealed class Daemon : IDisposable
             if (_scanner.ReadChanges(_state.JournalId, _state.LastUsn) is not { } changes)
                 return false;
 
+            _unsaved |= changes.Files.Count > 0 || !_state.ScanComplete;
             foreach (var file in changes.Files)
                 _queue.AddChanged(file);
             if (!_state.ScanComplete)
@@ -255,6 +259,7 @@ public sealed class Daemon : IDisposable
             _state.LastUsn = journal.NextUsn;
         _state.JournalId = journal.JournalId;
         _state.ScanComplete = false;
+        _unsaved = true;
         _walker = new DirectoryWalker(_volume);
     }
 
@@ -302,6 +307,7 @@ public sealed class Daemon : IDisposable
     private bool Retry()
     {
         var (files, directories) = _retries.Due(DateTime.UtcNow);
+        _unsaved |= directories.Count > 0;
         foreach (var file in files)
             _queue.Add(file, isRetry: true);
         foreach (var directory in directories)
@@ -322,6 +328,7 @@ public sealed class Daemon : IDisposable
     {
         using var pause = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         pause.CancelAfter(_options.SliceDuration);
+        _unsaved = true;
         try
         {
             Parallel.For(0, _workers, new ParallelOptions { MaxDegreeOfParallelism = _workers }, _ =>
@@ -337,6 +344,7 @@ public sealed class Daemon : IDisposable
         }
         catch (AggregateException ex) when (ex.InnerExceptions.OfType<CorruptionException>().FirstOrDefault() is { } corruption)
         {
+            _volume.EnsurePresent(); // throws if it only could not be read because the drive has been unplugged
             throw corruption;
         }
     }
@@ -381,12 +389,17 @@ public sealed class Daemon : IDisposable
     {
         var start = Stopwatch.GetTimestamp();
 
+        // Files on a drive that has been unplugged look as if they had been deleted. This throws
+        // in that case, so that they are not taken for done.
+        _volume.EnsurePresent();
+
         // In this order, a crash in between only means that some files are processed again.
         _hashTable.Flush();
         _state.PendingDirectories = _walker.SavePending();
         _state.Files = _queue.Save();
         _state.Retries = _retries.Save();
         _stateStore.Save(_state);
+        _unsaved = false;
 
         // With a large hash table, this can take long. Do not spend more than a tenth of the time on it.
         _lastCheckpoint = Stopwatch.GetTimestamp();
