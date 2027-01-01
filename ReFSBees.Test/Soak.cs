@@ -37,6 +37,7 @@ public sealed class Soak
     private int _comparisons;
     private volatile string? _failure;
     private long _lastKill = -1;
+    private volatile bool _dying; // it can take seconds until Windows has closed the handles of a killed process
     private int _violationsAtKill;
     private int _violations;
     private readonly Lock _longestLock = new();
@@ -214,9 +215,11 @@ public sealed class Soak
             if (once || (!_stop.IsCancellationRequested && (killAfter < 0 || start.ElapsedMilliseconds < killAfter)))
                 continue;
             Interlocked.Exchange(ref _lastKill, Stopwatch.GetTimestamp());
+            _dying = true;
             process.Kill();
             process.WaitForExit();
             Interlocked.Exchange(ref _lastKill, Stopwatch.GetTimestamp());
+            _dying = false;
             return "";
         }
         process.WaitForExit();
@@ -389,7 +392,8 @@ public sealed class Soak
     private void WhenAvailable(Action action)
     {
         var firstAttempt = Stopwatch.GetTimestamp();
-        string? conflict = null;
+        IOException? conflict = null;
+        var atKill = false;
         for (var attempt = 0; ; attempt++)
         {
             try
@@ -399,7 +403,8 @@ public sealed class Soak
             }
             catch (IOException ex) when ((ex.HResult & 0xFFFF) is 32 or 1224 && attempt < 500)
             {
-                conflict ??= $"{ex.Message} {ex.StackTrace!.Split('\n').First(static l => l.Contains("Soak"))}";
+                atKill |= conflict is null && _dying;
+                conflict ??= ex; // formatting it loads symbols, which can take a minute and must not be timed
                 Thread.Sleep(20);
             }
         }
@@ -414,10 +419,10 @@ public sealed class Soak
 
         var kill = Interlocked.Read(ref _lastKill);
         var sinceKill = kill < 0 ? double.MaxValue : Stopwatch.GetElapsedTime(kill, firstAttempt).TotalMilliseconds;
-        var atKill = sinceKill < 50;
+        atKill |= sinceKill < 50;
         Interlocked.Increment(ref atKill ? ref _violationsAtKill : ref _violations);
         Console.WriteLine($"Conflict {(atKill ? "while ReFSBees was killed" : $"{sinceKill:F0} ms after ReFSBees was killed")}, " +
-                          $"for {duration:F0} ms: {conflict}");
+                          $"for {duration:F0} ms: {conflict.Message} {conflict.StackTrace!.Split('\n').First(static l => l.Contains("Soak"))}");
     }
 
     /// <summary>A mix of chunks that occur over and over, zeros, and unique data.</summary>

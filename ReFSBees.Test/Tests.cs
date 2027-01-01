@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.IO.MemoryMappedFiles;
 using Microsoft.Win32.SafeHandles;
+using Windows.Win32;
 using Windows.Win32.Storage.FileSystem;
 
 namespace ReFSBees.Test;
@@ -1082,6 +1083,33 @@ public class VolumeTests(int clusterSize)
             Assert.That(state.Files!.Single(f => f.Id == IdOf(path).ToString()).Offset, Is.Positive);
             Assert.That(state.ScanComplete, Is.False);
         });
+    }
+
+    [Test]
+    public void Program_ToldToStop_ExitsCleanly([Values("ctrl-c", "ctrl-break", "close", "end-session")] string how)
+    {
+        PInvoke.SetConsoleCtrlHandler(null, false); // Ctrl+C may be off, e.g. over SSH, which is inherited
+        Create("a", RandomBytes(32 * 1024 * 1024));
+        using var process = System.Diagnostics.Process.Start(new ProcessStartInfo(
+            Path.ChangeExtension(typeof(Daemon).Assembly.Location, ".exe"),
+            $"--volume {_volume.DriveLetter} --hash-table-size 4MB --workers 1")
+        {
+            UseShellExecute = true, // a console of its own
+        })!;
+        try
+        {
+            Assert.That(() => File.Exists(Path.Combine(_handle.StateDirectory, "refsbees-hashtable.dat")), Is.True.After(60_000, 10));
+            Thread.Sleep(300);
+            RunTool(Path.ChangeExtension(typeof(VolumeTests).Assembly.Location, ".exe"), $"stop {how} {process.Id}");
+            Assert.That(process.WaitForExit(30_000), Is.True);
+            Assert.That(process.ExitCode, Is.Zero, "not ended by Windows");
+        }
+        finally
+        {
+            if (!process.HasExited)
+                process.Kill();
+        }
+        ChangeState(static state => Assert.That(state.JournalId, Is.Not.Zero, "must be saved"));
     }
 
     [Test]

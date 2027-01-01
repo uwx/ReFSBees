@@ -376,7 +376,7 @@ An open that conflicts with ours breaks the oplock and waits until we close the 
 - The guard is needed because opening the data handle can take long: virus scanners read the file before the open returns. Others are locked out by then, but there is no handle to request an oplock on yet.
 - The data handle needs an oplock of its own because our writes break the guard's.
 - Files that are only being read for hashing or matching are opened the same way, but share everything. Their oplock keeps programs waiting that want the file for themselves. Changes through other handles, such as our own clones, take it away, so it is renewed.
-- When ReFSBees is killed, Windows may drop the oplocks before it closes the files. Someone who is waiting at that moment gets a sharing violation, and it can take a long time until the files are available: usually seconds, but 102 seconds have been seen in the soak test. Without kills, there were neither violations nor waits of more than 6 seconds.
+- When ReFSBees is killed, its oplocks are gone as soon as its threads are, but Windows then closes its files one at a time. Each close needs a lock on the file within ReFS, which can be held up while ReFS writes data back. Others get sharing violations for the files that are still open: usually for less than a second, but 7 seconds have been seen in the soak test. Nothing in ReFSBees can prevent that, as it does not run anymore. Without kills, there were neither violations nor waits of more than 6 seconds.
 - The data handle is opened by `NtCreateFile` with `FILE_OPEN_REQUIRING_OPLOCK`. If someone has the file open for writing, `OpenFileById` would wait for our own guard forever, and it ignores `FILE_FLAG_OPEN_REQUIRING_OPLOCK`.
 
 Byte-range locks (`LockFileEx`) are not sufficient: writes through mapped views ignore them. A view written to between the comparison and the clone silently loses the write (verified on ReFS 3.14). They also block readers.
@@ -427,6 +427,7 @@ ReFSBees persists two pieces of state, in `.refsbees` on the volume or in `<--st
 | Scenario | Recovery |
 |---|---|
 | Clean shutdown | Resume from saved USN position |
+| Console closed, logoff, or Windows shutdown | Files are released first, then the state is saved. If that takes longer than Windows allows (about 5 seconds), resume from the last checkpoint |
 | Crash during scanning | Resume from the last checkpoint (every minute, or less often if writing the hash table takes more than 6 seconds); some files may be re-scanned (idempotent) |
 | Crash or power loss during dedup | No harm — both files have the same content, so it does not matter how far the clone got. |
 | Journal ID changed or journal wrapped | Full re-scan triggered |

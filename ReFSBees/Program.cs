@@ -20,18 +20,15 @@ catch (FormatException ex)
     return 2;
 }
 
-using var shutdown = new CancellationTokenSource();
-Console.CancelKeyPress += (_, e) =>
-{
-    e.Cancel = true;
-    shutdown.Cancel();
-};
+var shutdown = ShutdownSignal.Register();
 
 try
 {
     Privileges.EnableBackupAndRestore();
-    using var daemon = new Daemon(options);
-    daemon.Run(shutdown.Token);
+    using (var daemon = new Daemon(options))
+        daemon.Run(shutdown);
+    if (shutdown.IsCancellationRequested)
+        Console.WriteLine("Stopped");
     return 0;
 }
 catch (CorruptionException ex)

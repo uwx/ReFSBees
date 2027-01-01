@@ -111,7 +111,7 @@ The hash table needs 32 bytes per unique block to remember everything: 1 GB is e
 
 The hash table and scan position are stored in `.refsbees` on the volume, unless `--state-directory` is used. Delete that directory to start over. It is not deleted when you switch to `--state-directory`.
 
-Progress is saved every minute or so, even within large files. Stop ReFSBees with Ctrl+C at any time, and it continues there. Do not kill it if you can avoid it: programs that are waiting for a file at that moment get a sharing violation, and may not get access for a minute or more.
+Progress is saved every minute or so, even within large files. Stop ReFSBees with Ctrl+C at any time, and it continues there. Closing its window, logging off and shutting down Windows stop it cleanly, too. Windows only allows a few seconds for that, though, so with a large hash table on a slow drive, it may have to repeat what it did since progress was last saved. Do not kill it in Task Manager if you can avoid it: until Windows has closed the files it was using, which can take a few seconds on a busy drive, other programs may be refused access to them.
 
 ## Constraints & Limitations
 
