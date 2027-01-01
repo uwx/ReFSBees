@@ -172,7 +172,7 @@ Progress is saved every minute or so, even within large files. Stop ReFSBees wit
 
 ## License
 
-TBD
+MIT — see [LICENSE](LICENSE).
 
 ## Acknowledgments
 
