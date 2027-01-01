@@ -17,10 +17,16 @@ public interface IVolumeHandle : IDisposable
     /// <summary>The raw SafeFileHandle for DeviceIoControl calls.</summary>
     SafeFileHandle Handle { get; }
 
+    /// <summary>Whether random access is slow, as on hard drives. False if the drive does not tell.</summary>
+    bool HasSeekPenalty { get; }
+
     /// <summary>Where state is kept, normally the .refsbees directory on this volume.</summary>
     string StateDirectory { get; }
 
-    /// <summary>File ID of the .refsbees directory on this volume, whose files are never scanned. Empty if there is none.</summary>
+    /// <summary>
+    /// File ID of the state directory, whose files are never scanned. If that is on another volume, the ID of the
+    /// .refsbees directory on this one. Empty if there is neither.
+    /// </summary>
     FILE_ID_128 StateDirectoryId { get; }
 }
 
@@ -77,12 +83,18 @@ public delegate long DuplicateHandler(HashEntry existing, HashEntry candidate, S
 /// </summary>
 public interface IBlockHasher
 {
+    /// <summary>Statistics: bytes read to be hashed.</summary>
+    long BytesRead { get; }
+
     /// <summary>
     /// Hash the allocated blocks of a file, adding unknown ones to the hash table and
     /// reporting known ones to <paramref name="onDuplicate"/>. Does nothing if the file does not exist anymore.
     /// </summary>
+    /// <param name="start">Where to start, normally 0 or the result of an earlier call.</param>
+    /// <param name="pause">Makes this return early, but not without making progress.</param>
+    /// <returns>Where to continue, or null if the file is done.</returns>
     /// <exception cref="System.ComponentModel.Win32Exception">The file cannot be opened.</exception>
-    void HashFile(FILE_ID_128 fileId, DuplicateHandler onDuplicate, CancellationToken cancellationToken = default);
+    long? HashFile(FILE_ID_128 fileId, long start, DuplicateHandler onDuplicate, CancellationToken pause = default);
 }
 
 /// <summary>
@@ -92,10 +104,10 @@ public interface IDuplicateResolver
 {
     /// <summary>
     /// Verify that two blocks are byte-identical and extend the match region.
-    /// Returns null if the existing entry is unusable: its file is gone or its content differs.
+    /// Returns null if the existing entry is unusable: its file is gone or the content of the block differs.
     /// </summary>
     /// <exception cref="System.ComponentModel.Win32Exception">The existing entry's file is in use.</exception>
-    /// <param name="floor">Offset in the candidate's file below which the match is not extended.</param>
+    /// <param name="floor">Offset in the candidate's file at which the request starts at the earliest.</param>
     DedupRequest? Resolve(HashEntry existing, HashEntry candidate, SharedFile candidateFile, long floor = 0);
 }
 

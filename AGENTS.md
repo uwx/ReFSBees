@@ -72,4 +72,4 @@ All of these are native Win32 APIs. Use [CsWin32](https://github.com/microsoft/C
 ## Persistence
 
 - `refsbees-hashtable.dat` — memory-mapped hash table, periodically flushed
-- `refsbees-state.json` — scan cursor: USN journal ID, last USN, directories the scan has yet to visit, files to retry
+- `refsbees-state.json` — scan cursor: USN journal ID, last USN, queued files and their offsets, directories the scan has yet to visit, files to retry

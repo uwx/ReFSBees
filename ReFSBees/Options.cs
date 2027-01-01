@@ -7,7 +7,18 @@ public sealed record Options
 {
     public required string Volume { get; init; }
     public long HashTableSize { get; init; } = 1L << 30;
-    public int Workers { get; init; } = Environment.ProcessorCount;
+
+    /// <summary>Number of worker threads; null to choose depending on the drive.</summary>
+    public int? Workers { get; init; }
+
+    /// <summary>Size of the blocks to look up; null for the cluster size.</summary>
+    public int? BlockSize { get; init; }
+
+    /// <summary>Where to keep the hash table and state, instead of on the volume.</summary>
+    public string? StateDirectory { get; init; }
+
+    /// <summary>How long to work on files before looking at the journal again. Not on the command line.</summary>
+    public TimeSpan SliceDuration { get; init; } = TimeSpan.FromSeconds(10);
 
     /// <summary>Smallest number of bytes a clone must free, unless it covers a whole file.</summary>
     public long MinDedupSize { get; init; } = 16 * 1024;
@@ -34,7 +45,11 @@ public sealed record Options
           --hash-table-size <size>   Hash table size, e.g. 512MB (default: 1GB)
           --min-dedup-size <size>    Skip matches that free less than this, unless they
                                      cover a whole file (default: 16KB)
-          --workers <n>              Worker threads (default: CPU count)
+          --block-size <size>        Size of the blocks to look up, from the cluster size to 1MB.
+                                     Larger ones need a smaller hash table, but find less
+                                     (default: cluster size)
+          --state-directory <path>   Keep the hash table and scan position here, not on the volume
+          --workers <n>              Worker threads (default: 1 on hard drives, else CPU count)
           --once                     Exit after the volume is scanned and the journal is drained
           --rescan-days <n>          Scan the whole volume again after this many days, to find
                                      what was missed; 0 for never (default: 30)
@@ -71,7 +86,7 @@ public sealed record Options
                 continue;
             }
 
-            if (name is not ("--log" or "--rescan-days" or "--volume" or "--hash-table-size" or "--min-dedup-size" or "--workers"))
+            if (name is not ("--log" or "--block-size" or "--state-directory" or "--rescan-days" or "--volume" or "--hash-table-size" or "--min-dedup-size" or "--workers"))
                 throw new FormatException($"Unknown option '{name}'.");
             if (++i == args.Length)
                 throw new FormatException($"{name} requires a value.");
@@ -94,6 +109,17 @@ public sealed record Options
                     options = options with { HashTableSize = ParseSize(name, value) };
                     if (options.HashTableSize < HashTable.BucketSize)
                         throw new FormatException($"{name} must be at least {HashTable.BucketSize} bytes.");
+                    break;
+                case "--block-size":
+                    var blockSize = ParseSize(name, value);
+                    if (blockSize is < 4096 or > BlockHasher.MaxBlockSize || !long.IsPow2(blockSize))
+                        throw new FormatException($"{name} must be a power of two from 4KB to 1MB.");
+                    options = options with { BlockSize = (int)blockSize };
+                    break;
+                case "--state-directory":
+                    if (string.IsNullOrWhiteSpace(value))
+                        throw new FormatException($"{name} must not be empty.");
+                    options = options with { StateDirectory = value };
                     break;
                 case "--min-dedup-size":
                     options = options with { MinDedupSize = ParseSize(name, value) };

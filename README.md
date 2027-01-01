@@ -10,7 +10,7 @@ ReFSBees is a port/adaptation of [Zygo/bees](https://github.com/Zygo/bees) (Best
 
 2. **Incremental updates** — During and after the initial crawl, ReFSBees monitors the USN Change Journal (`FSCTL_QUERY_USN_JOURNAL` / `FSCTL_READ_USN_JOURNAL`) to discover only files that have been created or modified since the last scan position. Files are processed once they are closed. If the volume has no journal, ReFSBees creates one (64 MB).
 
-3. **Block hashing** — Each file's data is read in cluster-aligned blocks (4 KB or 64 KB, matching the volume's ReFS cluster size) and hashed with **xxHash64**. Hash→(FileId, Offset) pairs are inserted into a fixed-size, memory-mapped hash table.
+3. **Block hashing** — Each file's data is read in blocks (as large as the volume's clusters, 4 KB or 64 KB, unless `--block-size` is used) and hashed with **xxHash64**. Hash→(FileId, Offset) pairs are inserted into a fixed-size, memory-mapped hash table.
 
 4. **Duplicate detection** — When a newly hashed block matches an existing hash table entry, ReFSBees reads the candidate blocks from both files and performs a **byte-for-byte comparison** to confirm the match (since `FSCTL_DUPLICATE_EXTENTS_TO_FILE` does not verify content like btrfs `FILE_EXTENT_SAME`). Confirmed matches are extended forward and backward to find the longest contiguous run of duplicate data.
 
@@ -71,6 +71,26 @@ ReFSBees.exe --volume R: --dry-run --log clones.tsv
 ReFSBees.exe --volume R: --once
 ```
 
+### Checking that nothing was changed
+
+`scripts\Test-FileHashes.ps1` is an independent check. It saves a hash of every file before, and compares afterwards:
+
+```powershell
+.\scripts\Test-FileHashes.ps1 -Path R:\ -Manifest C:\hashes\R.tsv
+ReFSBees.exe --volume R: --once
+.\scripts\Test-FileHashes.ps1 -Path R:\ -Manifest C:\hashes\R.tsv -Compare
+```
+
+Files with a new size or modification time are only counted, as they were changed by other programs.
+
+### Large volumes and hard drives
+
+```powershell
+ReFSBees.exe --volume R: --block-size 64KB --hash-table-size 4GB --state-directory C:\ReFSBees
+```
+
+The hash table is accessed in random order, so it should fit into memory and be on an SSD. Larger blocks make do with a smaller one: with `--block-size 64KB`, 4 GB are enough for 8 TB of unique data. In return, duplicates that do not include a whole block at a multiple of the block size in both files are missed. Whole files are still found, whatever their size.
+
 ## Configuration
 
 | Option | Description | Default |
@@ -78,16 +98,20 @@ ReFSBees.exe --volume R: --once
 | `--volume` | ReFS volume drive letter or mount point | *(required)* |
 | `--hash-table-size` | Size of the hash table. Changing it starts a full scan | `1GB` |
 | `--min-dedup-size` | Skip matches that free less than this, unless they cover a whole file | `16KB` |
-| `--workers` | Number of worker threads | CPU count |
+| `--block-size` | Size of the blocks that are looked up, a power of two from the cluster size to 1 MB. Larger ones need a smaller hash table, but find less. Changing it starts a full scan | Cluster size |
+| `--state-directory` | Keep the hash table and scan position in this directory, in a subdirectory for the volume | `.refsbees` on the volume |
+| `--workers` | Number of worker threads | 1 on hard drives, else CPU count |
 | `--once` | Exit after the volume is scanned and the journal is drained | Off |
 | `--rescan-days` | Scan the whole volume again after this many days, to find what was missed; `0` for never | `30` |
 | `--verify` | Read deduplicated data back from disk, and stop with exit code 3 if it changed. Slower | Off |
 | `--dry-run` | Scan once and estimate what would be deduplicated, but change nothing on the volume. Overlapping matches may be counted twice | Off |
 | `--log` | Append every change to this tab-separated file. It is never truncated or rotated | Off |
 
-The hash table needs 32 bytes per unique cluster to remember everything: 1 GB is enough for 128 GB of unique data with 4 KB clusters, or 2 TB with 64 KB clusters. A smaller table works, but misses some duplicates; ReFSBees suggests a size after the scan if it was too small.
+The hash table needs 32 bytes per unique block to remember everything: 1 GB is enough for 128 GB of unique data with 4 KB blocks, or 2 TB with 64 KB blocks. A smaller table works, but misses some duplicates; ReFSBees suggests a size after the scan if it was too small.
 
-The hash table and scan position are stored in `.refsbees` on the volume. Delete that directory to start over.
+The hash table and scan position are stored in `.refsbees` on the volume, unless `--state-directory` is used. Delete that directory to start over. It is not deleted when you switch to `--state-directory`.
+
+Progress is saved every minute or so, even within large files. Stop ReFSBees with Ctrl+C at any time, and it continues there. Do not kill it if you can avoid it: programs that are waiting for a file at that moment get a sharing violation, and may not get access for a minute or more.
 
 ## Constraints & Limitations
 

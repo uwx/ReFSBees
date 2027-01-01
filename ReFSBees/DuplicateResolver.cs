@@ -3,7 +3,8 @@ using System.ComponentModel;
 
 namespace ReFSBees;
 
-public sealed class DuplicateResolver(IVolumeHandle volume) : IDuplicateResolver
+/// <param name="blockSize">Size of the blocks that are looked up; the cluster size by default.</param>
+public sealed class DuplicateResolver(IVolumeHandle volume, int? blockSize = null) : IDuplicateResolver
 {
     /// <summary>
     /// Longest region per request. Writers are locked out of both files while a request is executed,
@@ -25,6 +26,10 @@ public sealed class DuplicateResolver(IVolumeHandle volume) : IDuplicateResolver
             return null;
         var existingHandle = existingFile.Handle;
 
+        // The hash depends on this, but it may have changed, or a new file may have got the ID of a deleted one.
+        if (FileHelper.GetChecksumAlgorithm(existingHandle) != FileHelper.GetChecksumAlgorithm(candidateHandle))
+            return null;
+
         var existingEnd = RandomAccess.GetLength(existingHandle) / clusterSize * clusterSize;
         var candidateEnd = RandomAccess.GetLength(candidateHandle) / clusterSize * clusterSize;
 
@@ -33,14 +38,15 @@ public sealed class DuplicateResolver(IVolumeHandle volume) : IDuplicateResolver
             maxLength = Math.Min(maxLength, Math.Abs(existing.Offset - candidate.Offset)); // regions must not overlap
 
         var maxForward = Math.Min(maxLength, Math.Min(existingEnd - existing.Offset, candidateEnd - candidate.Offset));
-        if (maxForward <= 0)
+        var block = Math.Min(blockSize ?? clusterSize, candidateEnd - candidate.Offset); // the last one may be shorter
+        if (maxForward <= 0 || maxForward < block)
             return null;
 
         var alreadyShared = Ranges.SamePhysical(
             FileHelper.GetExtents(existingHandle, existing.Offset, maxForward, clusterSize), existing.Offset,
             FileHelper.GetExtents(candidateHandle, candidate.Offset, maxForward, clusterSize), candidate.Offset,
             maxForward, clusterSize);
-        if (alreadyShared is [{ Start: 0 } shared, ..])
+        if (alreadyShared is [{ Start: 0 } shared, ..] && shared.Length >= block)
             return new DedupRequest(
                 existing.FileId, candidate.FileId, existing.Offset, candidate.Offset, shared.Length, AlreadyShared: true);
 
@@ -65,7 +71,7 @@ public sealed class DuplicateResolver(IVolumeHandle volume) : IDuplicateResolver
                     break;
             }
 
-            if (forward == 0)
+            if (forward < block)
                 return null; // hash collision, or the existing file has changed
 
             var backward = 0L;
@@ -87,6 +93,10 @@ public sealed class DuplicateResolver(IVolumeHandle volume) : IDuplicateResolver
                 if (start > 0)
                     break;
             }
+
+            // A large block may begin before the floor. That part has just been cloned from
+            // elsewhere, so do not clone it again from here.
+            backward -= Math.Max(floor - candidate.Offset, 0);
 
             // The existing block is always the source. The other way round, blocks that were
             // already pointed at it would keep its clusters alive and nothing would be freed.

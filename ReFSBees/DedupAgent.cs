@@ -12,8 +12,10 @@ namespace ReFSBees;
 /// <param name="verify">Read regions back from disk after changing them.</param>
 /// <param name="dryRun">Only count what would be done.</param>
 /// <param name="log">Receives every change before it is made.</param>
+/// <param name="ownChanges">Receives the journal records of the changes.</param>
 public sealed class DedupAgent(
-    IVolumeHandle volume, long minDedupSize = 0, bool verify = false, bool dryRun = false, CloneLog? log = null) : IDedupAgent
+    IVolumeHandle volume, long minDedupSize = 0, bool verify = false, bool dryRun = false, CloneLog? log = null,
+    OwnChanges? ownChanges = null) : IDedupAgent
 {
     private const int CompareSize = 1024 * 1024;
 
@@ -34,7 +36,7 @@ public sealed class DedupAgent(
             // FSCTL_DUPLICATE_EXTENTS_TO_FILE does not compare, so nobody may write to either file between
             // the comparison and the clone. Byte-range locks do not stop writes through mapped views;
             // denying write sharing does, because opening fails while a writable view exists.
-            using var dest = ExclusiveFile.Open(volume.Handle, request.DestFileId, write: !dryRun);
+            using var dest = ExclusiveFile.Open(volume.Handle, request.DestFileId, write: !dryRun, ownChanges);
             if (dest is null)
                 return DedupOutcome.InUse;
 
@@ -50,7 +52,7 @@ public sealed class DedupAgent(
             }
 
             // Opening for writing shuts out readers that do not share write access, so only do it when needed.
-            using var writableSource = ExclusiveFile.Open(volume.Handle, request.SourceFileId, write: !dryRun);
+            using var writableSource = ExclusiveFile.Open(volume.Handle, request.SourceFileId, write: !dryRun, ownChanges);
             return writableSource is null
                 ? DedupOutcome.InUse
                 : Deduplicate(request, writableSource, dest, destReader, canPunchSource: true);

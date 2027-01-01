@@ -7,7 +7,8 @@ using static Windows.Win32.PInvoke;
 
 namespace ReFSBees;
 
-public sealed class UsnScanner(IVolumeHandle volume) : IUsnScanner
+/// <param name="ownChanges">Records to ignore.</param>
+public sealed class UsnScanner(IVolumeHandle volume, OwnChanges? ownChanges = null) : IUsnScanner
 {
     private const uint DataChangeReasons =
         USN_REASON_DATA_OVERWRITE | USN_REASON_DATA_EXTEND | USN_REASON_DATA_TRUNCATION | USN_REASON_FILE_CREATE;
@@ -103,7 +104,10 @@ public sealed class UsnScanner(IVolumeHandle volume) : IUsnScanner
                 // Files that are open for writing cannot be deduplicated. Their final record has all the reasons
                 // since they were opened.
                 else if ((record->Reason & DataChangeReasons) != 0 && (record->Reason & USN_REASON_CLOSE) != 0)
-                    files.Add(record->FileReferenceNumber);
+                {
+                    if (ownChanges?.Contains(record->FileReferenceNumber, record->Usn) != true)
+                        files.Add(record->FileReferenceNumber);
+                }
                 else if (moved)
                     movedFiles.Add(record->FileReferenceNumber);
             }

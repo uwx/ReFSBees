@@ -39,14 +39,19 @@ public sealed class Soak
     private long _lastKill = -1;
     private int _violationsAtKill;
     private int _violations;
+    private readonly Lock _longestLock = new();
+    private (double Milliseconds, string What) _longest;
     private readonly bool _withDaemon;
 
     // Not another file: NTFS has been seen returning stale data after a file was truncated and extended.
     private readonly byte[]?[] _expected = new byte[]?[Slots];
     private readonly List<string>[] _history = Enumerable.Range(0, Slots).Select(static _ => new List<string>()).ToArray();
 
-    private Soak(string volume, string mirror, int seed, bool power, bool withDaemon)
+    private readonly string _arguments; // additional ones for ReFSBees
+
+    private Soak(string volume, string mirror, int seed, bool power, bool withDaemon, string arguments)
     {
+        _arguments = arguments;
         _withDaemon = withDaemon;
         using (var handle = new VolumeHandle(volume))
             Unit = handle.ClusterSize;
@@ -74,7 +79,7 @@ public sealed class Soak
 
         var seed = args.Length > 4 ? int.Parse(args[4]) : Random.Shared.Next();
         Console.WriteLine($"Seed {seed}");
-        return new Soak(args[1], args[2], seed, power: args[0] == "power", withDaemon: args[0] != "control").Run(TimeSpan.FromSeconds(int.Parse(args[3])));
+        return new Soak(args[1], args[2], seed, power: args[0] == "power", withDaemon: args[0] != "control", string.Join(' ', args.Skip(5))).Run(TimeSpan.FromSeconds(int.Parse(args[3])));
     }
 
     private string PathOf(int slot) => $@"{_root}\d{_directoryOf[slot]}\{slot}";
@@ -119,7 +124,8 @@ public sealed class Soak
             });
         }
         Console.WriteLine($"{_operations} operations, {_comparisons} comparisons, {restarts} restarts, " +
-                          $"{_violations} conflicts, {_violationsAtKill} more while ReFSBees was killed");
+                          $"{_violations} conflicts, {_violationsAtKill} more while ReFSBees was killed; " +
+                          $"the longest operation took {_longest.Milliseconds:F0} ms ({_longest.What})");
         if (_violations > 0)
             _failure ??= "conflicts; exclude the volume from virus scanning, which causes them too";
         Console.WriteLine(_failure is null ? "SOAK OK" : $"SOAK FAILED: {_failure}");
@@ -147,7 +153,8 @@ public sealed class Soak
         }
         var used = clusters.Distinct().Count();
         Console.WriteLine($"{clusters.Count} clusters are stored in {used}");
-        if (used > clusters.Count * 2 / 3)
+        // Most of the data does not line up with larger blocks.
+        if (used > (_arguments.Contains("--block-size") ? clusters.Count * 19 / 20 : clusters.Count * 2 / 3))
             throw new InvalidOperationException("Too little was deduplicated.");
     }
 
@@ -184,7 +191,7 @@ public sealed class Soak
         using var process = new Process();
         process.StartInfo = new ProcessStartInfo(
             Path.Combine(AppContext.BaseDirectory, @"..\ReFSBees\ReFSBees.exe"),
-            $"--volume {_volume} --hash-table-size 4MB --min-dedup-size 4KB --verify --workers 4 --log \"{_mirror}\\clones.tsv\" {arguments}")
+            $"--volume {_volume} --hash-table-size 4MB --min-dedup-size 4KB --verify --workers 4 --log \"{_mirror}\\clones.tsv\" {_arguments} {arguments}")
         {
             UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true,
         };
@@ -198,6 +205,12 @@ public sealed class Soak
         var start = Stopwatch.StartNew();
         while (!process.WaitForExit(100))
         {
+            if (once && start.Elapsed > TimeSpan.FromMinutes(15))
+            {
+                process.Kill();
+                lock (output)
+                    throw new InvalidOperationException($"ReFSBees never finished: {output}");
+            }
             if (once || (!_stop.IsCancellationRequested && (killAfter < 0 || start.ElapsedMilliseconds < killAfter)))
                 continue;
             Interlocked.Exchange(ref _lastKill, Stopwatch.GetTimestamp());
@@ -375,25 +388,36 @@ public sealed class Soak
     /// </summary>
     private void WhenAvailable(Action action)
     {
+        var firstAttempt = Stopwatch.GetTimestamp();
+        string? conflict = null;
         for (var attempt = 0; ; attempt++)
         {
-            var start = Stopwatch.GetTimestamp();
             try
             {
                 action();
-                return;
+                break;
             }
             catch (IOException ex) when ((ex.HResult & 0xFFFF) is 32 or 1224 && attempt < 500)
             {
+                conflict ??= $"{ex.Message} {ex.StackTrace!.Split('\n').First(static l => l.Contains("Soak"))}";
                 Thread.Sleep(20);
-                var kill = Interlocked.Read(ref _lastKill);
-                var atKill = kill >= 0 && Stopwatch.GetElapsedTime(start, kill) > TimeSpan.FromMilliseconds(-50);
-                Interlocked.Increment(ref atKill ? ref _violationsAtKill : ref _violations);
-                if (attempt == 0)
-                    Console.WriteLine($"Conflict {(atKill ? "while ReFSBees was killed" : "")}: {ex.Message} " +
-                                  $"{ex.StackTrace!.Split('\n').First(static l => l.Contains("Soak"))}");
             }
         }
+        var duration = Stopwatch.GetElapsedTime(firstAttempt).TotalMilliseconds;
+        lock (_longestLock)
+        {
+            if (duration > _longest.Milliseconds)
+                _longest = (duration, $"until {DateTime.UtcNow:HH:mm:ss}{(conflict is null ? "" : ", with conflicts")}");
+        }
+        if (conflict is null)
+            return;
+
+        var kill = Interlocked.Read(ref _lastKill);
+        var sinceKill = kill < 0 ? double.MaxValue : Stopwatch.GetElapsedTime(kill, firstAttempt).TotalMilliseconds;
+        var atKill = sinceKill < 50;
+        Interlocked.Increment(ref atKill ? ref _violationsAtKill : ref _violations);
+        Console.WriteLine($"Conflict {(atKill ? "while ReFSBees was killed" : $"{sinceKill:F0} ms after ReFSBees was killed")}, " +
+                          $"for {duration:F0} ms: {conflict}");
     }
 
     /// <summary>A mix of chunks that occur over and over, zeros, and unique data.</summary>
@@ -422,7 +446,9 @@ public sealed class Soak
     private void Compare(int slot)
     {
         Interlocked.Increment(ref _comparisons);
-        if (Difference(PathOf(slot), _expected[slot]) is { } difference)
+        string? difference = null;
+        WhenAvailable(() => difference = Difference(PathOf(slot), _expected[slot]));
+        if (difference is not null)
             throw new InvalidDataException(
                 $"{difference}\nFile ID {FileIdOf(PathOf(slot))}. All that was done to it:\n{string.Join('\n', _history[slot])}\n");
     }

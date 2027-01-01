@@ -11,11 +11,12 @@ public sealed class VolumeHandle : IVolumeHandle
     public string RootPath { get; }
     public int ClusterSize { get; }
     public SafeFileHandle Handle { get; }
+    public bool HasSeekPenalty { get; }
     public string StateDirectory { get; }
     public FILE_ID_128 StateDirectoryId { get; }
 
     /// <param name="volume">Drive letter ("R", "R:", "R:\") or mount point directory.</param>
-    /// <param name="stateDirectory">Where to keep state instead of on the volume.</param>
+    /// <param name="stateDirectory">Where to keep state instead of on the volume, in a subdirectory for this volume.</param>
     /// <exception cref="Win32Exception">The volume cannot be opened.</exception>
     /// <exception cref="NotSupportedException">The volume does not support block cloning.</exception>
     public VolumeHandle(string volume, string? stateDirectory = null)
@@ -29,8 +30,9 @@ public sealed class VolumeHandle : IVolumeHandle
         if (!GetVolumeNameForVolumeMountPoint(RootPath, name))
             throw new Win32Exception();
 
+        var volumeName = name[..name.IndexOf('\0')].TrimEnd('\\').ToString();
         Handle = CreateFile(
-            name[..name.IndexOf('\0')].TrimEnd('\\').ToString(),
+            volumeName,
             (uint)(GENERIC_ACCESS_RIGHTS.GENERIC_READ | GENERIC_ACCESS_RIGHTS.GENERIC_WRITE),
             FILE_SHARE_MODE.FILE_SHARE_READ | FILE_SHARE_MODE.FILE_SHARE_WRITE,
             null,
@@ -41,20 +43,31 @@ public sealed class VolumeHandle : IVolumeHandle
 
         try
         {
+            HasSeekPenalty = FileHelper.HasSeekPenalty(Handle);
+
             var ownDirectory = Path.Combine(RootPath, ".refsbees");
-            StateDirectory = stateDirectory ?? ownDirectory;
+            StateDirectory = stateDirectory is null
+                ? ownDirectory
+                : Path.Combine(stateDirectory, volumeName[volumeName.IndexOf('{')..]);
             Directory.CreateDirectory(StateDirectory);
-            if (Directory.Exists(ownDirectory))
-            {
-                using var directory = OpenDirectory(ownDirectory);
-                StateDirectoryId = FileHelper.GetFileId(directory);
-            }
+
+            var state = GetId(StateDirectory);
+            if (state.VolumeSerialNumber == GetId(RootPath).VolumeSerialNumber)
+                StateDirectoryId = state.FileId;
+            else if (Directory.Exists(ownDirectory))
+                StateDirectoryId = GetId(ownDirectory).FileId;
         }
         catch
         {
             Handle.Dispose();
             throw;
         }
+    }
+
+    private static FILE_ID_INFO GetId(string directory)
+    {
+        using var handle = OpenDirectory(directory);
+        return FileHelper.GetFileIdInfo(handle);
     }
 
     /// <summary>Make sure the volume supports block cloning and return its cluster size.</summary>

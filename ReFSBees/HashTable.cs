@@ -31,10 +31,12 @@ public sealed class HashTable : IHashTable
     public long Capacity => (long)_bucketCount * EntriesPerBucket;
 
     /// <summary>
-    /// True if there was no usable table on disk, so nothing scanned before is remembered.
+    /// Whether there is a table of this size. The bucket of a hash depends on the size, so any other is unusable.
     /// </summary>
-    public bool IsNew { get; }
+    public static bool Exists(string filePath, long tableSize)
+        => new FileInfo(filePath) is { Exists: true } file && file.Length == tableSize - tableSize % BucketSize;
 
+    /// <summary>Open the table, or create an empty one if there is none of this size.</summary>
     public HashTable(string filePath, long tableSize)
     {
         tableSize -= tableSize % BucketSize;
@@ -46,10 +48,7 @@ public sealed class HashTable : IHashTable
         for (var i = 0; i < _locks.Length; i++)
             _locks[i] = new Lock();
 
-        // The bucket of a hash depends on the table size, so a table of another size is unusable.
-        var file = new FileInfo(filePath);
-        IsNew = !file.Exists || file.Length != tableSize;
-        if (IsNew)
+        if (!Exists(filePath, tableSize))
         {
             using var fs = File.Create(filePath);
             fs.SetLength(tableSize);

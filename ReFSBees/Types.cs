@@ -68,10 +68,15 @@ public sealed class ScanState
     /// <summary>IDs of directories the scan has yet to visit; null if it has not started.</summary>
     public List<string>? PendingDirectories { get; set; }
 
+    /// <summary>Files waiting to be processed, from directories visited and from journal records read.</summary>
+    public List<QueuedFile>? Files { get; set; }
+
+    /// <summary>Size of the blocks in the hash table; 0 in states from before it was configurable.</summary>
+    public int BlockSize { get; set; }
+
     /// <summary>Files and directories that were in use.</summary>
     public List<RetryEntry>? Retries { get; set; }
 }
 
 [JsonSerializable(typeof(ScanState))]
-[JsonSourceGenerationOptions(WriteIndented = true)]
 public partial class ReFSBeesSerializationContext : JsonSerializerContext;

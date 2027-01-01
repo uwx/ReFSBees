@@ -84,6 +84,10 @@ For each file, the hasher first queries allocated ranges via `FSCTL_QUERY_ALLOCA
 - **Miss**: Insert `(hash, FileId128, offset)` into the table.
 - **Hit**: Forward `(newFileId, newOffset, existingFileId, existingOffset)` to the Duplicate Resolver.
 
+Blocks are as large as a cluster, or larger with `--block-size`. They start at multiples of the block size in every file, regardless of holes; the last one of a file may be shorter, so that small files and the ends of files are covered. Matches are still extended and cloned by the cluster. If one ends within a block, that block is looked up as well, but only the part after the match is cloned.
+
+On drives with a seek penalty (`IOCTL_STORAGE_QUERY_PROPERTY`), there is only one worker by default.
+
 ### Phase 3: Verification & Extension
 
 ```
@@ -185,17 +189,19 @@ Each bucket operates as an independent LRU list, following the same algorithm as
 2. **Promotion**: When an entry produces a confirmed dedupe match, it is moved to position 0 (head). This pins "useful" hashes near the front.
 3. **Replacement**: The first block with a given hash keeps its entry, so that all duplicates share the same clusters. If the entry turns out to be unusable (file deleted, content changed, reference limit reached), the block that was compared with it takes its place.
 
-Buckets are guarded by striped locks. The bucket of a hash depends on the table size, so changing the size starts with an empty table and a full scan.
+Buckets are guarded by striped locks. The bucket of a hash depends on the table size, so changing the size starts with an empty table and a full scan. So does changing the block size. The state is reset before the table is replaced, or a crash in between could leave an empty table that is believed to be complete.
 
 ### Sizing Guidelines
 
-Every unique cluster takes one entry of 32 bytes:
+Every unique block takes one entry of 32 bytes:
 
-| Hash Table Size | Entries | Unique data, 4 KB clusters | Unique data, 64 KB clusters |
+| Hash Table Size | Entries | Unique data, 4 KB blocks | Unique data, 64 KB blocks |
 |---|---|---|---|
 | 128 MB | 4 M | 16 GB | 256 GB |
 | 1 GB | 32 M | 128 GB | 2 TB |
 | 8 GB | 256 M | 1 TB | 16 TB |
+
+The table is accessed at random. If it does not fit into memory, nearly every block needs a read and later a write of 4 KB, so it should at least not be on a hard drive (`--state-directory`).
 
 A smaller table still finds duplicates that are close to each other in the scan, and long ones, as a single remembered block is enough to find a whole match.
 
@@ -210,16 +216,19 @@ A smaller table still finds duplicates that are close to each other in the scan,
 ```
 state.LastUsn = current end of the journal
 stack = [root]
-until stack is empty:
-    process the changes since state.LastUsn
-    pop and list directories until 1024 files are found; push their subdirectories
-    process the files
-    checkpoint = stack
+until stack and queue are empty:
+    read the journal from state.LastUsn to its end; queue changed files at the front
+    if there are fewer than 1024 files in the queue:
+        pop and list directories until 1024 files are found; queue the files, push the subdirectories
+    process files from the queue for 10 seconds, then pause them
+    checkpoint = LastUsn, stack, queue
 ```
 
-The journal position is taken *before* the walk, and changes are processed between batches. Changes made during the scan are not lost, and the journal does not wrap during a long scan.
+The journal position is taken *before* the walk, so changes made during the scan are not lost.
 
-The walk alone would miss what is moved from a directory it has yet to visit to one it has already visited. So while the scan is running, renamed files are processed, and renamed directories are walked (again). The scan is only complete once the journal has been read up to where it ended when the walk was finished.
+Work is done in time slices because a single file can take hours, during which the journal could wrap and all progress could be lost. When a slice is over, files that are being processed are put back into the queue with the offset to continue at. A file that changes while it is paused is processed again from the start, but only after it has been finished: starting over at once might never end with a large file that changes often.
+
+The walk alone would miss what is moved from a directory it has yet to visit to one it has already visited. So while the scan is running, renamed files are queued, and renamed directories are walked (again). The scan is only complete once the journal has been read up to where it ended when the walk was finished.
 
 The scan is repeated every 30 days (`--rescan-days`) to find duplicates of blocks that were evicted from the hash table, and files that were in use for too long.
 
@@ -234,15 +243,16 @@ loop:
     query the journal; if its ID changed or state.LastUsn < FirstUsn: start a full scan
     DeviceIoControl(hVolume, FSCTL_READ_USN_JOURNAL, &readData, ..., outBuf, ...)
     for each USN_RECORD_V3 in outBuf:
-        enqueue FileReferenceNumber if the file was closed, unless its parent is .refsbees
-    process the files
+        enqueue FileReferenceNumber if the file was closed, unless its parent is the state directory
     state.LastUsn = next USN from output
-    if there was nothing to read: wait 2 seconds
+    repeat until there is nothing to read
+    process files from the queue for 10 seconds
+    if there was nothing to do: wait 2 seconds
 ```
 
 Only records with `USN_REASON_CLOSE` count: files that are open for writing cannot be deduplicated, and the record written when they are closed has all the reasons accumulated since they were opened. Renames count at once.
 
-Cloning writes journal records itself, so every deduplicated file is processed once more. Its regions are then found to be shared already without comparing them, and the process settles.
+Cloning writes journal records itself. They must not get files processed again: apart from the wasted time, that might never end, as files can keep getting the same data cloned from each other in turns. ReFS ignores `USN_SOURCE_DATA_MANAGEMENT`, which is meant for this. Instead, `FSCTL_WRITE_USN_CLOSE_RECORD` is called right after a file is opened exclusively and again before it is closed. Nobody else can write to it in between, so the records after the first and up to the second are our own and are skipped. What others changed before is part of the first record, even if someone still has the file open.
 
 ### USN Reason Filtering
 
@@ -329,7 +339,7 @@ Before issuing `FSCTL_DUPLICATE_EXTENTS_TO_FILE`:
 1. **Cluster alignment**: `SourceFileOffset`, `TargetFileOffset`, and `ByteCount` must all be multiples of the volume's cluster size.
 2. **Partial last cluster**: Left out. ReFS accepts a byte count that is rounded up beyond the end of the file, but gives the destination a private copy of that cluster.
 3. **Size limit**: `ByteCount` must be < 4 GB. Regions are limited to 16 MB anyway.
-4. **Integrity Streams**: Both files must have the same Integrity Streams setting. The checksum algorithm is the seed of the block hash, so blocks of files with different settings never match.
+4. **Integrity Streams**: Both files must have the same Integrity Streams setting. The checksum algorithm is the seed of the block hash, so blocks of files with different settings never match. The setting is compared again before cloning, as it can change and file IDs can be reused.
 5. **Sparse compatibility**: If the source is sparse, the destination must be sparse.
 6. **Reference limit**: ReFS allows about 8175 references per cluster and then fails with `ERROR_BLOCK_TOO_MANY_REFERENCES`. The block at hand replaces the exhausted one in the hash table.
 
@@ -366,7 +376,7 @@ An open that conflicts with ours breaks the oplock and waits until we close the 
 - The guard is needed because opening the data handle can take long: virus scanners read the file before the open returns. Others are locked out by then, but there is no handle to request an oplock on yet.
 - The data handle needs an oplock of its own because our writes break the guard's.
 - Files that are only being read for hashing or matching are opened the same way, but share everything. Their oplock keeps programs waiting that want the file for themselves. Changes through other handles, such as our own clones, take it away, so it is renewed.
-- When ReFSBees is killed, Windows may drop the oplocks before it closes the files. Someone who is waiting at that moment gets a sharing violation.
+- When ReFSBees is killed, Windows may drop the oplocks before it closes the files. Someone who is waiting at that moment gets a sharing violation, and it can take a long time until the files are available: usually seconds, but 102 seconds have been seen in the soak test. Without kills, there were neither violations nor waits of more than 6 seconds.
 - The data handle is opened by `NtCreateFile` with `FILE_OPEN_REQUIRING_OPLOCK`. If someone has the file open for writing, `OpenFileById` would wait for our own guard forever, and it ignores `FILE_FLAG_OPEN_REQUIRING_OPLOCK`.
 
 Byte-range locks (`LockFileEx`) are not sufficient: writes through mapped views ignore them. A view written to between the comparison and the clone silently loses the write (verified on ReFS 3.14). They also block readers.
@@ -400,13 +410,14 @@ Block cloning does not modify timestamps, security descriptors, or visible conte
 
 ### Saved State
 
-ReFSBees persists two pieces of state:
+ReFSBees persists two pieces of state, in `.refsbees` on the volume or in `<--state-directory>\{volume GUID}`:
 
 1. **Hash table file** (`refsbees-hashtable.dat`) — memory-mapped, periodically flushed. On crash, the hash table may be slightly stale (missing recent inserts), which only means some recent duplicates might be rescanned — no data is lost.
 
 2. **Scan cursor file** (`refsbees-state.json`) — contains:
    - USN Journal ID (to detect journal recreation)
-   - Last processed USN
+   - Last USN read
+   - Files in the queue, and where to continue in them
    - Whether the last full scan was completed, and when
    - IDs of the directories the scan has yet to visit
    - Files and directories to try again, and when
@@ -416,7 +427,7 @@ ReFSBees persists two pieces of state:
 | Scenario | Recovery |
 |---|---|
 | Clean shutdown | Resume from saved USN position |
-| Crash during scanning | Resume from the last checkpoint (every minute); some files may be re-scanned (idempotent) |
+| Crash during scanning | Resume from the last checkpoint (every minute, or less often if writing the hash table takes more than 6 seconds); some files may be re-scanned (idempotent) |
 | Crash or power loss during dedup | No harm — both files have the same content, so it does not matter how far the clone got. |
 | Journal ID changed or journal wrapped | Full re-scan triggered |
 | Hash table file missing or of another size | Full re-scan with empty table (all blocks are new) |

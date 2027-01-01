@@ -104,7 +104,10 @@ public static class FileHelper
         return null;
     }
 
-    public static unsafe FILE_ID_128 GetFileId(SafeFileHandle handle)
+    public static FILE_ID_128 GetFileId(SafeFileHandle handle) => GetFileIdInfo(handle).FileId;
+
+    /// <summary>The ID of a file, and the serial number of its volume.</summary>
+    internal static unsafe FILE_ID_INFO GetFileIdInfo(SafeFileHandle handle)
     {
         FILE_ID_INFO info;
         if (!GetFileInformationByHandleEx(
@@ -112,7 +115,7 @@ public static class FileHelper
                 &info, (uint)sizeof(FILE_ID_INFO)))
             throw new Win32Exception();
 
-        return info.FileId;
+        return info;
     }
 
     /// <summary>The path of an open file, relative to its volume, or a placeholder if it cannot be determined.</summary>
@@ -228,6 +231,34 @@ public static class FileHelper
             handle, FSCTL_GET_INTEGRITY_INFORMATION, null, 0, &info, sizeof(FSCTL_GET_INTEGRITY_INFORMATION_BUFFER));
 
         return info.ChecksumAlgorithm;
+    }
+
+    /// <summary>
+    /// Have the USN journal record all changes since the file was opened first, as if it had been closed by everyone.
+    /// Returns the record's USN, or null if there is no journal.
+    /// </summary>
+    internal static unsafe long? WriteUsnCloseRecord(SafeFileHandle handle)
+    {
+        long usn;
+        var error = Control(handle, FSCTL_WRITE_USN_CLOSE_RECORD, null, 0, &usn, sizeof(long), out var bytesReturned);
+        return error == WIN32_ERROR.ERROR_SUCCESS && bytesReturned == sizeof(long) ? usn : null;
+    }
+
+    /// <summary>Whether a volume's drive says that random access is slow. False if it does not tell.</summary>
+    internal static unsafe bool HasSeekPenalty(SafeFileHandle volume)
+    {
+        var query = new STORAGE_PROPERTY_QUERY
+        {
+            PropertyId = STORAGE_PROPERTY_ID.StorageDeviceSeekPenaltyProperty,
+            QueryType = STORAGE_QUERY_TYPE.PropertyStandardQuery,
+        };
+        DEVICE_SEEK_PENALTY_DESCRIPTOR descriptor;
+        var error = Control(
+            volume, IOCTL_STORAGE_QUERY_PROPERTY, &query, sizeof(STORAGE_PROPERTY_QUERY),
+            &descriptor, sizeof(DEVICE_SEEK_PENALTY_DESCRIPTOR), out var bytesReturned);
+        return error == WIN32_ERROR.ERROR_SUCCESS
+               && bytesReturned >= sizeof(DEVICE_SEEK_PENALTY_DESCRIPTOR)
+               && descriptor.IncursSeekPenalty;
     }
 
     public static unsafe void SetSparse(SafeFileHandle handle) => ControlOrThrow(handle, FSCTL_SET_SPARSE, null, 0);
