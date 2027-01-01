@@ -43,6 +43,9 @@ public sealed partial class MainWindow : Window
             var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
             var appWindow = AppWindow.GetFromWindowId(Win32Interop.GetWindowIdFromWindow(hwnd));
             appWindow.Resize(new SizeInt32(width, height));
+            var icon = Path.Combine(AppContext.BaseDirectory, "app.ico");
+            if (File.Exists(icon))
+                appWindow.SetIcon(icon);
         }
         catch
         {

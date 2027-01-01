@@ -1,5 +1,7 @@
 # ReFSBees
 
+<img src="assets/app.png" width="96" align="right" alt="ReFSBees icon">
+
 **Best-Effort Extent-Same for ReFS** — a block-level userspace deduplication agent for the Windows Resilient File System (ReFS).
 
 ReFSBees is a port/adaptation of [Zygo/bees](https://github.com/Zygo/bees) (Best-Effort Extent-Same), re-targeted from btrfs on Linux to ReFS on Windows. It runs as a continuous background daemon that scans a ReFS volume for duplicate data blocks and eliminates them using ReFS block cloning, reclaiming disk space without affecting file contents or semantics.

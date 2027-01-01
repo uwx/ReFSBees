@@ -12,6 +12,8 @@
     <MajorUpgrade DowngradeErrorMessage="A newer version of ReFSBees is already installed." />
     <MediaTemplate EmbedCab="yes" />
     <ui:WixUI Id="WixUI_Minimal" />
+    <Icon Id="AppIcon" SourceFile="$(var.AppIconPath)" />
+    <Property Id="ARPPRODUCTICON" Value="AppIcon" />
 
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="ReFSBees" />
@@ -34,6 +36,7 @@
       <Shortcut Id="ConfiguratorShortcut"
                 Name="ReFSBees Configurator"
                 Description="Configure the ReFSBees deduplication service"
+                Icon="AppIcon"
                 Target="[INSTALLFOLDER]ReFSBees.Configurator.exe"
                 WorkingDirectory="INSTALLFOLDER" />
       <RegistryValue Root="HKCU" Key="Software\ReFSBees" Name="Shortcut" Type="integer" Value="1" KeyPath="yes" />
