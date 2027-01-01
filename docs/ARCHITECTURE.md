@@ -301,6 +301,8 @@ while (matchStart > end of the last region cloned):
 
 The existing block is always the source of the clone. The other way round, earlier duplicates would keep its clusters allocated and nothing would be freed.
 
+With several workers, that can still happen: if two files with the same new data are processed at once, each can become the source of a part of it. When one of them is then cloned from the other, files that were cloned from it before are left with the old clusters, and may pass them on. `CloneTracker` therefore remembers clones for as long as a file is being processed that was there before them. When a file gets other clusters, those cloned from that part of it are queued again. They go through the same steps as any file, which also covers those cloned from them in turn. The number of clones remembered, and how often a file is queued again, are limited; whatever is missed is merged by the next scan of the whole volume.
+
 ### Cost/Benefit Filter
 
 A clone fragments the file and adds metadata, so matches that free less than `--min-dedup-size` (16 KB) are skipped, unless they make up all whole clusters of a file. Clusters that are already shared do not count.

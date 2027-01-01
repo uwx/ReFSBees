@@ -34,6 +34,7 @@ public sealed class Daemon : IDisposable
     private readonly RetryList _retries;
     private readonly OwnChanges _ownChanges = new();
     private readonly FileQueue _queue;
+    private readonly CloneTracker _tracker;
 
     private ScanState _state;
     private DirectoryWalker _walker;
@@ -76,10 +77,11 @@ public sealed class Daemon : IDisposable
         }
 
         _scanner = new UsnScanner(_volume, _ownChanges);
-        _agent = new DedupAgent(_volume, options.MinDedupSize, options.Verify, options.DryRun, _log, _ownChanges);
-        _hasher = new BlockHasher(_volume, _hashTable, _blockSize);
-        _processor = new FileProcessor(_volume, _hashTable, _hasher, new DuplicateResolver(_volume, _blockSize), _agent);
         _queue = new FileQueue(_state.Files);
+        _tracker = new CloneTracker(_queue.AddAgain);
+        _agent = new DedupAgent(_volume, options.MinDedupSize, options.Verify, options.DryRun, _log, _ownChanges, options.DryRun ? null : _tracker);
+        _hasher = new BlockHasher(_volume, _hashTable, _blockSize);
+        _processor = new FileProcessor(_volume, _hashTable, _hasher, new DuplicateResolver(_volume, _blockSize), _agent, options.DryRun ? null : _tracker);
         _retries = new RetryList(_state.Retries);
         _walker = DirectoryWalker.Idle(_volume);
     }
@@ -353,6 +355,7 @@ public sealed class Daemon : IDisposable
     {
         var id = FILE_ID_128.Parse(file.Id);
         FileResult result;
+        _tracker.Begin(id);
         try
         {
             result = _processor.Process(id, file.Offset, pause.Token);
@@ -373,7 +376,7 @@ public sealed class Daemon : IDisposable
         }
 
         var (inUse, isRetry) = (file.InUse, file.IsRetry);
-        if (!_queue.Finish(file))
+        if (!_tracker.End(id, () => _queue.Finish(file)))
             return;
         Interlocked.Increment(ref _filesProcessed);
         lock (_retries)

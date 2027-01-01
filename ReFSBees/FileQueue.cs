@@ -23,6 +23,10 @@ public sealed class QueuedFile
     /// <summary>It was queued because it was in use before.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public bool IsRetry { get; set; }
+
+    /// <summary>It is being processed.</summary>
+    [JsonIgnore]
+    public bool IsTaken { get; set; }
 }
 
 /// <summary>
@@ -71,6 +75,22 @@ public sealed class FileQueue
         _waiting.AddFirst(file);
     }
 
+    /// <summary>Process a file from the start, again if it is being processed. Thread-safe.</summary>
+    public void AddAgain(FILE_ID_128 id)
+    {
+        lock (_lock)
+        {
+            if (_files.TryGetValue(id, out var file))
+            {
+                file.Changed |= file.IsTaken || file.Offset > 0;
+                return;
+            }
+            file = new QueuedFile { Id = id.ToString() };
+            _files.Add(id, file);
+            _waiting.AddFirst(file);
+        }
+    }
+
     /// <summary>Take the next file. It has to be handed back to <see cref="Pause"/> or <see cref="Finish"/>.</summary>
     public QueuedFile? Take()
     {
@@ -78,7 +98,10 @@ public sealed class FileQueue
         {
             var file = _waiting.First?.Value;
             if (file is not null)
+            {
                 _waiting.RemoveFirst();
+                file.IsTaken = true;
+            }
             return file;
         }
     }
@@ -87,7 +110,10 @@ public sealed class FileQueue
     public void Pause(QueuedFile file)
     {
         lock (_lock)
+        {
+            file.IsTaken = false;
             _waiting.AddFirst(file);
+        }
     }
 
     /// <summary>Hand back a file that is done. Returns false if it changed meanwhile and thus stays in the queue.</summary>
@@ -95,6 +121,7 @@ public sealed class FileQueue
     {
         lock (_lock)
         {
+            file.IsTaken = false;
             if (!file.Changed)
             {
                 _files.Remove(FILE_ID_128.Parse(file.Id));

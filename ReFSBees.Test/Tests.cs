@@ -63,6 +63,20 @@ public class FileQueueTests
     }
 
     [Test]
+    public void AddAgain_WhileTaken_StartsOverOnce()
+    {
+        var queue = new FileQueue();
+        queue.AddAgain(Id);
+        var file = queue.Take()!;
+        queue.AddAgain(Id);
+        Assert.That(queue.Finish(file), Is.False);
+        queue.AddAgain(Id); // is waiting already
+        file = queue.Take()!;
+        Assert.That(queue.Finish(file), Is.True);
+        Assert.That(queue.Count, Is.Zero);
+    }
+
+    [Test]
     public void SameFile_IsQueuedOnce_AndChangedOnesGoFirst()
     {
         var other = new FILE_ID_128(3, 4);
@@ -193,9 +207,15 @@ public class ServiceTests
         Privileges.EnableBackupAndRestore();
         var state = Directory.CreateTempSubdirectory("refsbees-test-").FullName;
         using var volume = ReFsVolume.Create(2UL * 1024 * 1024 * 1024);
-        var data = new byte[256 * 1024 * 1024];
-        Random.Shared.NextBytes(data);
-        File.WriteAllBytes(Path.Combine(volume.RootPath, "a"), data);
+
+        // Full of duplicates, as it could be read from the cache before the drive is gone. Cloning needs the drive.
+        var block = new byte[1024 * 1024];
+        Random.Shared.NextBytes(block);
+        using (var stream = File.Create(Path.Combine(volume.RootPath, "a")))
+        {
+            for (var i = 0; i < 256; i++)
+                stream.Write(block);
+        }
 
         var options = new Options { Volume = volume.DriveLetter, HashTableSize = 4 * 1024 * 1024, Workers = 1, StateDirectory = state };
         RunUntilItReads(static _ => { });
@@ -219,6 +239,83 @@ public class ServiceTests
             cancel.Cancel();
             run.GetAwaiter().GetResult();
         }
+    }
+}
+
+[TestFixture]
+public class CloneTrackerTests
+{
+    private static readonly FILE_ID_128 A = new(1, 0), B = new(2, 0), C = new(3, 0), D = new(4, 0);
+
+    private readonly List<FILE_ID_128> _again = [];
+
+    [SetUp]
+    public void SetUp() => _again.Clear();
+
+    private static DedupRequest From(FILE_ID_128 source, FILE_ID_128 dest, long offset = 0, long length = 100)
+        => new(source, dest, offset, offset, length);
+
+    [Test]
+    public void SourceGetsOtherClusters_ItsClonesFollow_AndTheirs()
+    {
+        var tracker = new CloneTracker(_again.Add);
+        tracker.Begin(A);
+        tracker.Add(From(A, B), changed: true);
+        tracker.Begin(B);
+        Assert.That(tracker.End(B, static () => true), Is.True);
+        tracker.Add(From(B, C), changed: true);
+        Assert.That(_again, Is.Empty);
+
+        tracker.Add(From(D, A), changed: true);
+        Assert.That(_again, Is.EqualTo(new[] { B }), "C has to wait, or it would find the old clusters in B again");
+        tracker.End(A, static () => true);
+
+        tracker.Begin(B);
+        tracker.Add(From(D, B), changed: true);
+        Assert.That(_again, Is.EqualTo(new[] { B, C }));
+        tracker.End(B, static () => true);
+        tracker.Begin(C);
+        tracker.Add(From(D, C), changed: true);
+        tracker.End(C, static () => true);
+        Assert.That(_again, Is.EqualTo(new[] { B, C }));
+        Assert.That(tracker.Count, Is.Zero, "nothing matters anymore");
+    }
+
+    [Test]
+    public void UnrelatedChanges_AreIgnored()
+    {
+        var tracker = new CloneTracker(_again.Add);
+        tracker.Begin(A);
+        tracker.Add(From(A, B), changed: true);
+        tracker.Add(From(D, A, offset: 100), changed: true); // another part
+        tracker.Add(From(D, A), changed: false); // had them already
+        Assert.That(_again, Is.Empty);
+    }
+
+    [Test]
+    public void FilesThatKeepReplacingEachOther_ComeToAnEnd()
+    {
+        var tracker = new CloneTracker(_again.Add);
+        tracker.Begin(A);
+        for (var i = 0; i < 100; i++)
+        {
+            tracker.Add(From(A, B), changed: true);
+            tracker.Add(From(B, A), changed: true);
+        }
+        Assert.That(_again, Has.Count.LessThan(10));
+    }
+
+    [Test]
+    public void OldestClones_AreForgotten()
+    {
+        var tracker = new CloneTracker(_again.Add, maxClones: 10);
+        tracker.Begin(A);
+        tracker.Add(From(A, B), changed: true);
+        for (var i = 0; i < 10; i++)
+            tracker.Add(From(A, C), changed: true);
+        tracker.Add(From(D, A), changed: true);
+        Assert.That(tracker.Count, Is.EqualTo(10));
+        Assert.That(_again, Does.Contain(C).And.Not.Contain(B));
     }
 }
 

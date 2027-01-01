@@ -9,7 +9,8 @@ public readonly record struct FileResult(long? ResumeAt, bool InUse);
 
 /// <summary>Runs files through the hash, resolve and clone stages. Thread-safe.</summary>
 public sealed class FileProcessor(
-    IVolumeHandle volume, IHashTable hashTable, IBlockHasher hasher, IDuplicateResolver resolver, IDedupAgent agent)
+    IVolumeHandle volume, IHashTable hashTable, IBlockHasher hasher, IDuplicateResolver resolver, IDedupAgent agent,
+    CloneTracker? tracker = null)
 {
     private long _unreadableFiles;
 
@@ -46,7 +47,11 @@ public sealed class FileProcessor(
             if (!IsExhausted(existing)
                 && resolver.Resolve(existing, candidate, candidateFile, floor) is { } request)
             {
-                var outcome = request.AlreadyShared ? DedupOutcome.Shared : agent.Deduplicate(request, candidateFile);
+                var outcome = DedupOutcome.Shared;
+                if (request.AlreadyShared)
+                    tracker?.Add(request, changed: false);
+                else
+                    outcome = agent.Deduplicate(request, candidateFile);
                 if (outcome != DedupOutcome.SourceFull)
                 {
                     inUse |= outcome == DedupOutcome.InUse;
