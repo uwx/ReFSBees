@@ -19,6 +19,7 @@ public sealed partial class MainWindow : Window
     private static readonly SolidColorBrush Amber = new(Color.FromArgb(255, 0xD2, 0x99, 0x22));
     private static readonly SolidColorBrush Gray = new(Color.FromArgb(255, 0x8B, 0x94, 0x9E));
 
+    private readonly DispatcherTimer _statsTimer;
     private List<VolumeItem> _volumes = [];
     private VolumeItem? _selected;
     private bool _loading;
@@ -33,6 +34,14 @@ public sealed partial class MainWindow : Window
         MinDedupBox.Minimum = 0; MinDedupBox.Maximum = double.MaxValue; MinDedupBox.SmallChange = 4; MinDedupBox.LargeChange = 16; MinDedupBox.Value = 16;
         ResizeWindow(1120, 840);
         _loading = false;
+        _statsTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
+        _statsTimer.Tick += (_, _) =>
+        {
+            if (!_loading && !_busy && _selected is not null)
+                UpdateStatistics();
+        };
+        Closed += (_, _) => _statsTimer.Stop();
+        _statsTimer.Start();
         RefreshVolumes();
     }
 
@@ -85,6 +94,7 @@ public sealed partial class MainWindow : Window
         LogPathText.Text = "";
         LogBox.Text = "";
         CommandPreview.Text = "";
+        ClearStatistics();
         UpdateButtons();
     }
 
@@ -107,6 +117,7 @@ public sealed partial class MainWindow : Window
             : "Not installed. Install the service to deduplicate this volume in the background.";
 
         UpdateLog();
+        UpdateStatistics();
         UpdateCommandPreview();
         UpdateButtons();
     }
@@ -255,6 +266,103 @@ public sealed partial class MainWindow : Window
         var args = new List<string> { ServiceControl.ReFSBeesPath, "--install-service" };
         args.AddRange(ServiceControl.BuildArgs(_selected.Root, settings));
         CommandPreview.Text = string.Join(" ", args.Select(static s => s.Length > 0 && !s.Any(char.IsWhiteSpace) ? s : $"\"{s}\""));
+    }
+
+    private void ClearStatistics()
+    {
+        SavedSpaceText.Text = "—";
+        SavedSpaceDetailText.Text = "";
+        SavedClonesText.Text = "—";
+        SavedUpdatedText.Text = "";
+        ProgressStateText.Text = "Not installed";
+        ProgressDetailText.Text = "";
+        LastProgressText.Text = "";
+        LastProgressText.Visibility = Visibility.Collapsed;
+        ProgressBar.Visibility = Visibility.Collapsed;
+        ProgressBar.IsIndeterminate = false;
+    }
+
+    private void UpdateStatistics()
+    {
+        if (_selected is null)
+        {
+            ClearStatistics();
+            return;
+        }
+
+        var stateDirectory = string.IsNullOrWhiteSpace(StateDirectoryBox.Text) ? null : StateDirectoryBox.Text.Trim();
+        var stats = VolumeStatsReader.Read(_selected.Root, stateDirectory, ServiceControl.LogPathFor(_selected.Root));
+        var running = _selected.State == ServiceState.Running;
+
+        if (!stats.HasState)
+        {
+            SavedSpaceText.Text = "—";
+            SavedSpaceDetailText.Text = "No saved state yet";
+            SavedClonesText.Text = "—";
+            SavedUpdatedText.Text = "";
+        }
+        else
+        {
+            SavedSpaceText.Text = VolumeItem.FormatBytes(stats.SavedBytes);
+            var used = Math.Max(0, _selected.TotalBytes - _selected.FreeBytes);
+            SavedSpaceDetailText.Text = stats.SavedBytes > 0 && used + stats.SavedBytes > 0
+                ? $"{stats.SavedBytes * 100.0 / (used + stats.SavedBytes):0.#}% of data"
+                : "No deduplication yet";
+            SavedClonesText.Text = stats.SavedClones.ToString("N0", CultureInfo.CurrentCulture);
+            SavedUpdatedText.Text = stats.SavedUpdated is { } updated
+                ? $"Updated {updated.ToLocalTime().ToString("g", CultureInfo.CurrentCulture)}"
+                : "";
+        }
+
+        var pending = stats.HasState && (!stats.ScanComplete || stats.PendingDirectories > 0 || stats.QueuedFiles > 0 || stats.Retries > 0);
+        if (!stats.HasState)
+        {
+            ProgressStateText.Text = _selected.State switch
+            {
+                ServiceState.Running => "Waiting for first scan",
+                ServiceState.Stopped => "No progress saved",
+                ServiceState.NotInstalled => "Not installed",
+                _ => _selected.StateText,
+            };
+            ProgressDetailText.Text = _selected.State == ServiceState.NotInstalled
+                ? "Install the service to deduplicate this volume."
+                : "";
+            ProgressBar.Visibility = Visibility.Collapsed;
+            ProgressBar.IsIndeterminate = false;
+        }
+        else if (pending)
+        {
+            ProgressStateText.Text = running ? "Scanning…" : "Paused";
+            var parts = new List<string>();
+            if (stats.QueuedFiles > 0)
+                parts.Add($"{stats.QueuedFiles:N0} file{(stats.QueuedFiles == 1 ? "" : "s")} queued");
+            if (stats.PendingDirectories > 0)
+                parts.Add($"{stats.PendingDirectories:N0} folder{(stats.PendingDirectories == 1 ? "" : "s")} to visit");
+            if (stats.Retries > 0)
+                parts.Add($"{stats.Retries:N0} to retry");
+            ProgressDetailText.Text = string.Join(" · ", parts);
+            ProgressBar.Visibility = running ? Visibility.Visible : Visibility.Collapsed;
+            ProgressBar.IsIndeterminate = running;
+        }
+        else
+        {
+            ProgressStateText.Text = running ? "Watching for changes" : "Up to date";
+            ProgressDetailText.Text = stats.LastScan is { } scan
+                ? $"Last full scan {scan.ToLocalTime().ToString("g", CultureInfo.CurrentCulture)}"
+                : "";
+            ProgressBar.Visibility = Visibility.Collapsed;
+            ProgressBar.IsIndeterminate = false;
+        }
+
+        if (!string.IsNullOrWhiteSpace(stats.LastProgressLine))
+        {
+            LastProgressText.Text = $"Last progress: {stats.LastProgressLine}";
+            LastProgressText.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            LastProgressText.Visibility = Visibility.Collapsed;
+        }
     }
 
     private void UpdateLog()
@@ -485,7 +593,11 @@ public sealed partial class MainWindow : Window
         }, "Service stopped");
     }
 
-    private void RefreshLog_Click(object sender, RoutedEventArgs e) => UpdateLog();
+    private void RefreshLog_Click(object sender, RoutedEventArgs e)
+    {
+        UpdateLog();
+        UpdateStatistics();
+    }
 
     private void OpenLog_Click(object sender, RoutedEventArgs e)
     {

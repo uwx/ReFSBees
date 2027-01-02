@@ -131,6 +131,47 @@
                         </StackPanel>
                     </Border>
 
+                    <!-- Statistics card -->
+                    <Border Style="{StaticResource CardStyle}">
+                        <StackPanel Spacing="12">
+                            <TextBlock Text="Deduplication" Style="{ThemeResource SubtitleTextBlockStyle}" />
+                            <Grid ColumnSpacing="18">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+                                <StackPanel Spacing="2">
+                                    <TextBlock Text="Space saved" Style="{ThemeResource CaptionTextBlockStyle}"
+                                               Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                    <TextBlock x:Name="SavedSpaceText" Text="—" Style="{ThemeResource SubtitleTextBlockStyle}" />
+                                    <TextBlock x:Name="SavedSpaceDetailText" Style="{ThemeResource CaptionTextBlockStyle}"
+                                               Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap" />
+                                </StackPanel>
+                                <StackPanel Grid.Column="1" Spacing="2">
+                                    <TextBlock Text="Clones" Style="{ThemeResource CaptionTextBlockStyle}"
+                                               Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                    <TextBlock x:Name="SavedClonesText" Text="—" Style="{ThemeResource SubtitleTextBlockStyle}" />
+                                    <TextBlock x:Name="SavedUpdatedText" Style="{ThemeResource CaptionTextBlockStyle}"
+                                               Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap" />
+                                </StackPanel>
+                                <StackPanel Grid.Column="2" Spacing="2">
+                                    <TextBlock Text="Dedup progress" Style="{ThemeResource CaptionTextBlockStyle}"
+                                               Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                    <TextBlock x:Name="ProgressStateText" Text="Not installed" Style="{ThemeResource BodyStrongTextBlockStyle}"
+                                               TextWrapping="Wrap" />
+                                    <ProgressBar x:Name="ProgressBar" IsIndeterminate="True" Visibility="Collapsed"
+                                                 HorizontalAlignment="Stretch" />
+                                    <TextBlock x:Name="ProgressDetailText" Style="{ThemeResource CaptionTextBlockStyle}"
+                                               Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap" />
+                                </StackPanel>
+                            </Grid>
+                            <TextBlock x:Name="LastProgressText" Style="{ThemeResource CaptionTextBlockStyle}"
+                                       Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap"
+                                       Visibility="Collapsed" />
+                        </StackPanel>
+                    </Border>
+
                     <!-- Settings card -->
                     <Border Style="{StaticResource CardStyle}">
                         <StackPanel Spacing="14">

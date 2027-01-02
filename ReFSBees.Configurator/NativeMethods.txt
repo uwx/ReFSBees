@@ -12,4 +12,5 @@ ControlService
 SERVICE_CONTROL_STOP
 StartService
 GetDiskFreeSpace
+GetVolumeNameForVolumeMountPoint
 WIN32_ERROR

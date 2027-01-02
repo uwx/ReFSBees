@@ -44,6 +44,8 @@ public sealed class Daemon : IDisposable
     private bool _unsaved = true; // lets the drive spin down when there is nothing to do
     private long _filesProcessed;
     private long _lastProgress;
+    private long _statsSavedBytes;
+    private long _statsSavedClones;
 
     public long BytesDeduplicated => _agent.BytesDeduplicated;
     public long BytesRead => _hasher.BytesRead;
@@ -94,7 +96,13 @@ public sealed class Daemon : IDisposable
         if (savedBlockSize != _blockSize || !HashTable.Exists(path, _options.HashTableSize))
         {
             // In this order, or a crash could leave an empty table with a state that says everything is in there.
-            _state = new ScanState { BlockSize = _blockSize };
+            _state = new ScanState
+            {
+                BlockSize = _blockSize,
+                SavedBytes = _state.SavedBytes,
+                SavedClones = _state.SavedClones,
+                SavedUpdated = _state.SavedUpdated,
+            };
             _stateStore.Save(_state);
             File.Delete(path);
         }
@@ -398,6 +406,16 @@ public sealed class Daemon : IDisposable
 
         // In this order, a crash in between only means that some files are processed again.
         _hashTable.Flush();
+        var bytes = _agent.BytesDeduplicated;
+        var clones = _agent.OperationsPerformed;
+        if (bytes != _statsSavedBytes || clones != _statsSavedClones)
+        {
+            _state.SavedBytes += bytes - _statsSavedBytes;
+            _state.SavedClones += clones - _statsSavedClones;
+            _state.SavedUpdated = DateTime.UtcNow;
+            _statsSavedBytes = bytes;
+            _statsSavedClones = clones;
+        }
         _state.PendingDirectories = _walker.SavePending();
         _state.Files = _queue.Save();
         _state.Retries = _retries.Save();

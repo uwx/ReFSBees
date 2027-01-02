@@ -81,6 +81,15 @@ public sealed class ScanState
 
     /// <summary>Files and directories that were in use.</summary>
     public List<RetryEntry>? Retries { get; set; }
+
+    /// <summary>Total bytes freed by deduplication across runs.</summary>
+    public long SavedBytes { get; set; }
+
+    /// <summary>Total clone operations performed across runs.</summary>
+    public long SavedClones { get; set; }
+
+    /// <summary>When the saved-space statistics were last updated.</summary>
+    public DateTime? SavedUpdated { get; set; }
 }
 
 [JsonSerializable(typeof(ScanState))]

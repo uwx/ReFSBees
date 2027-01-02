@@ -1255,6 +1255,34 @@ public class VolumeTests(int clusterSize)
     public void Daemon_BlockSmallerThanCluster_IsRejected()
         => Assert.That(() => new Daemon(DaemonOptions with { BlockSize = Cluster / 2 }), Throws.InstanceOf<NotSupportedException>());
 
+    [Test]
+    public void Daemon_AccumulatesSavedSpaceStatistics()
+    {
+        var data = RandomBytes(4 * Cluster);
+        var a = Create("a", data);
+        var b = Create("b", data);
+        RunDaemon();
+        ChangeState(state =>
+        {
+            Assert.That(state.SavedBytes, Is.EqualTo((long)data.Length));
+            Assert.That(state.SavedClones, Is.GreaterThanOrEqualTo(1));
+            Assert.That(state.SavedUpdated, Is.Not.Null);
+        });
+
+        RunDaemon(); // nothing new to deduplicate
+        ChangeState(state => Assert.That(state.SavedBytes, Is.EqualTo((long)data.Length)));
+
+        var c = Create("c", data);
+        RunDaemon();
+        ChangeState(state =>
+        {
+            Assert.That(state.SavedBytes, Is.EqualTo(2L * data.Length));
+            Assert.That(state.SavedClones, Is.GreaterThanOrEqualTo(2));
+        });
+        Assert.That(ClustersOf(c), Is.EqualTo(ClustersOf(a)));
+        Assert.That(ClustersOf(b), Is.EqualTo(ClustersOf(a)));
+    }
+
     #endregion
 
     #region State directory

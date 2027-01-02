@@ -98,6 +98,7 @@ The service has full access to the computer, so it can only be installed from a 
 `ReFSBees.Configurator.exe` is a WinUI 3 app that manages the services from a window. The installer puts it in the Start Menu, next to `ReFSBees.exe`; it needs administrator rights, because the services do.
 
 - Lists the ReFS volumes on the computer and the state of each service.
+- Shows cumulative space saved and clone count from the volume's saved state, plus scan progress (queued files, folders to visit, retries, and the last progress summary from the service log). Updates every two seconds.
 - Lets you choose the options from the table above, shows the exact command line, and installs, changes, starts, stops and removes the service. **Apply & restart** stops the service and installs it again with the new options; the hash table and scan position are kept.
 - Shows the last lines of the service log and opens it.
 
