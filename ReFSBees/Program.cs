@@ -7,9 +7,31 @@ if (args.Contains("--help"))
     return 0;
 }
 
-var command = args is ["--service" or "--install-service" or "--uninstall-service", ..] ? args[0] : null;
+var command = args is ["--service" or "--install-service" or "--uninstall-service" or "--uninstall-all-services", ..] ? args[0] : null;
 if (command is not null)
     args = args[1..];
+
+if (command == "--uninstall-all-services")
+{
+    if (args.Length > 0)
+    {
+        Console.Error.WriteLine("--uninstall-all-services takes no arguments.");
+        return 2;
+    }
+
+    try
+    {
+        var removed = ServiceInstaller.UninstallAll();
+        foreach (var name in removed)
+            Console.WriteLine($"{name} was stopped and removed. Its hash table and scan position were kept.");
+        return 0;
+    }
+    catch (Exception ex) when (ex is Win32Exception or UnauthorizedAccessException)
+    {
+        Console.Error.WriteLine($"Error: {ex.Message}");
+        return 1;
+    }
+}
 
 Options options;
 try

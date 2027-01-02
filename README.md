@@ -81,6 +81,8 @@ A service starts with Windows, runs while nobody is logged on, and has up to 5 m
 dotnet publish ReFSBees -c Release -r win-x64 --self-contained -o "C:\Program Files\ReFSBees"
 & "C:\Program Files\ReFSBees\ReFSBees.exe" --install-service --volume R: --hash-table-size 1GB
 & "C:\Program Files\ReFSBees\ReFSBees.exe" --uninstall-service --volume R:
+# Remove the services for every volume
+& "C:\Program Files\ReFSBees\ReFSBees.exe" --uninstall-all-services
 ```
 
 All options work except `--once` and `--dry-run`. To change them or to update ReFSBees, uninstall the service, and install it again; it continues where it was.
@@ -103,7 +105,7 @@ The settings are stored in the service's command line, so the configurator reads
 
 ### Installer and releases
 
-The MSI installs `ReFSBees.exe` (Native AOT, a single file, no .NET runtime needed) and the configurator (also Native AOT, with the Windows App SDK included) into `C:\Program Files\ReFSBees`, with a Start Menu shortcut. Stop and remove the services in the configurator before upgrading or uninstalling: Windows Installer cannot replace or delete files that a running service still uses.
+The MSI installs `ReFSBees.exe` (Native AOT, a single file, no .NET runtime needed) and the configurator (also Native AOT, with the Windows App SDK included) into `C:\Program Files\ReFSBees`, with a Start Menu shortcut. It does not enable deduplication on any volume. Uninstalling the MSI stops and removes all ReFSBees services first, keeping their hash tables and scan positions. Upgrades also remove the services, so install them again in the configurator after upgrading.
 
 To build the MSI locally, run from an elevated prompt in the repository:
 

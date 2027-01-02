@@ -1345,14 +1345,16 @@ public class VolumeTests(int clusterSize)
         ServiceInstaller.Install(volume, ServiceInstaller.CommandLine(
             Path.ChangeExtension(typeof(Daemon).Assembly.Location, ".exe"),
             ["--volume", volume, "--hash-table-size", "4MB"]));
+        IReadOnlyList<string> removed;
         try
         {
             Assert.That(() => ClustersOf(b).SequenceEqual(ClustersOf(a)), Is.True.After(120_000, 1000));
         }
         finally
         {
-            ServiceInstaller.Uninstall(volume);
+            removed = ServiceInstaller.UninstallAll();
         }
+        Assert.That(removed, Does.Contain(ServiceInstaller.NameFor(volume)));
         ChangeState(static state => Assert.That(state.JournalId, Is.Not.Zero, "must be saved"));
         Assert.That(File.ReadAllLines(ServiceInstaller.LogPathFor(volume))[^1], Does.EndWith("Stopped"));
         Assert.That(() => ServiceInstaller.Uninstall(volume), Throws.InstanceOf<Win32Exception>(), "gone");

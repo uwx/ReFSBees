@@ -42,6 +42,7 @@ public sealed record Options
         Usage: ReFSBees --volume <drive or mount point> [options]
                ReFSBees --install-service --volume <drive or mount point> [options]
                ReFSBees --uninstall-service --volume <drive or mount point>
+               ReFSBees --uninstall-all-services
 
         A service starts with Windows, and has time to save its work when Windows shuts down.
 

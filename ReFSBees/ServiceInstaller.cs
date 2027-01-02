@@ -128,15 +128,52 @@ public static unsafe class ServiceInstaller
 
     /// <summary>Stop the service, which saves its state, and remove it. Its state is kept.</summary>
     /// <exception cref="Win32Exception">There is no such service, or it does not stop.</exception>
-    public static void Uninstall(string volume)
+    public static void Uninstall(string volume) => UninstallByName(NameFor(volume));
+
+    /// <summary>Stop and remove every service that runs ReFSBees, for all volumes. Their state is kept.</summary>
+    /// <exception cref="Win32Exception">One of the services could not be removed.</exception>
+    public static IReadOnlyList<string> UninstallAll()
+    {
+        using var services = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services");
+        if (services is null)
+            return [];
+
+        var removed = new List<string>();
+        Win32Exception? firstError = null;
+        foreach (var name in services.GetSubKeyNames()
+                     .Where(static name => name.StartsWith("ReFSBees-", StringComparison.OrdinalIgnoreCase))
+                     .Order(StringComparer.OrdinalIgnoreCase))
+        {
+            try
+            {
+                UninstallByName(name);
+                removed.Add(name);
+            }
+            catch (Win32Exception ex) when (ex.NativeErrorCode is (int)WIN32_ERROR.ERROR_SERVICE_DOES_NOT_EXIST
+                                                or (int)WIN32_ERROR.ERROR_SERVICE_MARKED_FOR_DELETE)
+            {
+                // Already gone, or another process is finishing the removal.
+            }
+            catch (Win32Exception ex)
+            {
+                firstError ??= ex;
+            }
+        }
+
+        if (firstError is not null)
+            throw firstError;
+        return removed;
+    }
+
+    private static void UninstallByName(string name)
     {
         using var manager = OpenManager(SC_MANAGER_CONNECT);
-        using var service = OpenService(manager, NameFor(volume), SERVICE_ALL_ACCESS);
+        using var service = OpenService(manager, name, SERVICE_ALL_ACCESS);
         if (service.IsInvalid)
             throw new Win32Exception();
 
         StopAndWait(service);
-        if (!DeleteService(service))
+        if (!DeleteService(service) && Marshal.GetLastPInvokeError() != (int)WIN32_ERROR.ERROR_SERVICE_MARKED_FOR_DELETE)
             throw new Win32Exception();
     }
 

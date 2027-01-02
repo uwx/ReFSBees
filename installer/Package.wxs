@@ -25,12 +25,30 @@
 
     <Feature Id="Main" Title="ReFSBees" Level="1">
       <ComponentGroupRef Id="InstallFiles" />
+      <ComponentRef Id="DaemonExe" />
       <ComponentRef Id="Shortcut" />
     </Feature>
 
     <ComponentGroup Id="InstallFiles" Directory="INSTALLFOLDER">
-      <Files Include="$(var.StageDir)\**" />
+      <Files Include="$(var.StageDir)\**">
+        <Exclude Files="$(var.StageDir)\ReFSBees.exe" />
+      </Files>
     </ComponentGroup>
+
+    <Component Id="DaemonExe" Directory="INSTALLFOLDER">
+      <File Id="ReFSBeesExe" Source="$(var.StageDir)\ReFSBees.exe" KeyPath="yes" />
+    </Component>
+
+    <CustomAction Id="RemoveServices"
+                  FileRef="ReFSBeesExe"
+                  ExeCommand="--uninstall-all-services"
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="check" />
+
+    <InstallExecuteSequence>
+      <Custom Action="RemoveServices" Before="RemoveFiles" Condition="REMOVE=&quot;ALL&quot;" />
+    </InstallExecuteSequence>
 
     <Component Id="Shortcut" Directory="ApplicationProgramsFolder">
       <Shortcut Id="ConfiguratorShortcut"
